@@ -153,11 +153,12 @@ rm -rf "$HOME/.local/share/com.julyx10.lap" \
 ```bash
 # macOS 系统依赖
 xcode-select --install
-brew install nasm pkg-config autoconf automake libtool cmake
+brew install nasm pkg-config autoconf automake libtool cmake libomp
 
 # Linux 系统依赖
 # sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
 #   patchelf nasm clang pkg-config autoconf automake libtool cmake
+# (使用 CC=clang 构建时还需要 libomp-dev 以提供 omp.h)
 
 # 克隆并编译
 git clone --recursive https://github.com/julyx10/lap.git

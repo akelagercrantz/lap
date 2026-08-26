@@ -3,6 +3,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 extern "C" {
 
 struct LapLibRawImage {
@@ -122,10 +126,23 @@ int lap_libraw_get_dimensions(libraw_data_t *raw, unsigned int *width,
   return LIBRAW_SUCCESS;
 }
 
-int lap_libraw_get_meta(libraw_data_t *raw, LapLibRawMeta *out) {
+// Set this on every unpacking entry point: the per-thread OpenMP setting
+// persists when pool threads are reused, and some CR3/RAF unpackers are parallel.
+static void lap_set_omp_threads(int max_threads) {
+#ifdef _OPENMP
+  omp_set_num_threads(max_threads > 0 ? max_threads : 1);
+#else
+  (void)max_threads;
+#endif
+}
+
+int lap_libraw_get_meta(libraw_data_t *raw, LapLibRawMeta *out,
+                        int max_threads) {
   if (!raw || !out) {
     return LIBRAW_UNSPECIFIED_ERROR;
   }
+
+  lap_set_omp_threads(max_threads);
 
   int ret = libraw_unpack(raw);
   if (ret != LIBRAW_SUCCESS) {
@@ -227,13 +244,15 @@ int lap_libraw_extract_thumbnail(libraw_data_t *raw, int index,
 }
 
 int lap_libraw_render_preview(libraw_data_t *raw, int half_size,
-                              int strict_data_error,
+                              int strict_data_error, int max_threads,
                               LapLibRawImage *out) {
   if (!raw || !out) {
     return LIBRAW_UNSPECIFIED_ERROR;
   }
 
   std::memset(out, 0, sizeof(*out));
+
+  lap_set_omp_threads(max_threads);
 
   if (half_size) {
     raw->params.half_size = 1;

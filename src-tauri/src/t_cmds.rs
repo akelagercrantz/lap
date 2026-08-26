@@ -1100,6 +1100,12 @@ pub fn get_folder_thumb_count(file_type: i64, folder_id: i64) -> i64 {
     AThumb::get_folder_thumb_count(file_type, folder_id).unwrap_or_default()
 }
 
+/// Prioritize an already-queued RAW preview.
+#[tauri::command]
+pub fn prioritize_raw_preview(file_path: &str) -> bool {
+    t_image::prioritize_raw_preview(file_path)
+}
+
 /// edit an image
 #[tauri::command]
 pub async fn edit_image(params: t_image::EditParams) -> Result<bool, String> {

@@ -153,11 +153,12 @@ Lap 설정에서 사용자 지정 데이터베이스 저장 폴더를 선택했�
 ```bash
 # macOS 시스템 의존성
 xcode-select --install
-brew install nasm pkg-config autoconf automake libtool cmake
+brew install nasm pkg-config autoconf automake libtool cmake libomp
 
 # Linux 시스템 의존성
 # sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
 #   patchelf nasm clang pkg-config autoconf automake libtool cmake
+# (CC=clang로 빌드하는 경우 omp.h를 위해 libomp-dev도 필요)
 
 # 복제 및 빌드
 git clone --recursive https://github.com/julyx10/lap.git

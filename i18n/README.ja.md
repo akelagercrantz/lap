@@ -153,11 +153,12 @@ Lapの設定でカスタムデータベース保存先を選択している場�
 ```bash
 # macOS システム依存関係
 xcode-select --install
-brew install nasm pkg-config autoconf automake libtool cmake
+brew install nasm pkg-config autoconf automake libtool cmake libomp
 
 # Linux システム依存関係
 # sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
 #   patchelf nasm clang pkg-config autoconf automake libtool cmake
+# (CC=clang でビルドする場合は omp.h のために libomp-dev も必要)
 
 # クローンとビルド
 git clone --recursive https://github.com/julyx10/lap.git

@@ -53,7 +53,7 @@ jobs:
           submodules: recursive
 
       - name: Install system dependencies
-        run: brew install nasm pkg-config
+        run: brew install nasm pkg-config libomp
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

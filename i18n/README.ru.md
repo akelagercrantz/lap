@@ -153,11 +153,12 @@ rm -rf "$HOME/.local/share/com.julyx10.lap" \
 ```bash
 # Системные зависимости macOS
 xcode-select --install
-brew install nasm pkg-config autoconf automake libtool cmake
+brew install nasm pkg-config autoconf automake libtool cmake libomp
 
 # Системные зависимости Linux
 # sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
 #   patchelf nasm clang pkg-config autoconf automake libtool cmake
+# (сборка с CC=clang дополнительно требует libomp-dev для omp.h)
 
 # Клонирование и сборка
 git clone --recursive https://github.com/julyx10/lap.git

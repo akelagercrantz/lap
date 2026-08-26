@@ -59,7 +59,7 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: contains(matrix.platform, 'macos')
-        run: brew install nasm pkg-config
+        run: brew install nasm pkg-config libomp
 
       - name: Install system dependencies (Linux only)
         if: startsWith(matrix.target, 'x86_64-unknown-linux') || startsWith(matrix.target, 'aarch64-unknown-linux')

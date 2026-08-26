@@ -60,6 +60,18 @@
     "resources": {
       "resources/models/*": "models",
       "resources/ffmpeg/*": "ffmpeg"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libgomp1"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "libgomp"
+        ]
+      }
     }
   },
   "plugins": {

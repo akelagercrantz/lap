@@ -10,6 +10,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 build = "build.rs"
 
+[dev-dependencies]
+# Adds start_paused for the cooldown test; Tokio full excludes test-util.
+tokio = { version = "1.50.0", features = ["test-util"] }
+
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"

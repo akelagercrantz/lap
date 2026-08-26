@@ -6900,7 +6900,7 @@ impl AThumb {
         }
 
         tauri::async_runtime::spawn(async move {
-            let generated = tauri::async_runtime::spawn_blocking(move || {
+            let generated = crate::t_cpu::run_background_blocking(move || {
                 let duration = if file_type == 2 {
                     AFile::get_file_info(file_id)
                         .ok()

@@ -2505,7 +2505,8 @@ fn schedule_synced_file_processing(app_handle: tauri::AppHandle, task: SyncedFil
         let orientation = task.orientation;
         let file_id = task.file_id;
         let album_id = task.album_id;
-        let thumb_result = tauri::async_runtime::spawn_blocking(move || {
+
+        let thumb_result = crate::t_cpu::run_background_blocking(move || {
             let album_sync_lock = album_sync_lock(album_id);
             let _album_sync_guard = match album_sync_lock.lock() {
                 Ok(guard) => guard,
@@ -2546,7 +2547,7 @@ fn schedule_synced_file_processing(app_handle: tauri::AppHandle, task: SyncedFil
         let app_handle_for_embedding = app_handle.clone();
         let file_path = task.file_path.clone();
         let album_id = task.album_id;
-        let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = crate::t_cpu::run_background_blocking(move || {
             let album_sync_lock = album_sync_lock(album_id);
             let _album_sync_guard = match album_sync_lock.lock() {
                 Ok(guard) => guard,
@@ -3305,7 +3306,7 @@ async fn process_thumbnail_task(
         .map_err(|e| format!("Failed to acquire thumbnail permit: {}", e))?;
 
     let task_for_thumb = task.clone();
-    let thumb_ok = tauri::async_runtime::spawn_blocking(move || {
+    let thumb_ok = crate::t_cpu::run_background_blocking(move || {
         match crate::t_sqlite::AThumb::get_or_create_thumb(
             task_for_thumb.file_id,
             &task_for_thumb.file_path,
@@ -3367,7 +3368,7 @@ async fn process_thumbnail_task(
     let app_handle_for_embedding = app_handle.clone();
     let file_id = task.file_id;
     let file_path = task.file_path.clone();
-    let embedding_ok = tauri::async_runtime::spawn_blocking(move || {
+    let embedding_ok = crate::t_cpu::run_background_blocking(move || {
         let ai_state: State<crate::t_ai::AiState> = app_handle_for_embedding.state();
         match crate::t_sqlite::AFile::generate_embedding(&ai_state, file_id) {
             Ok(_) => true,

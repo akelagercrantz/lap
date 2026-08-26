@@ -20,6 +20,7 @@ mod t_cluster;
 mod t_cmds;
 mod t_common;
 mod t_config;
+mod t_cpu;
 mod t_dedup;
 mod t_face;
 mod t_heif;
@@ -302,6 +303,7 @@ async fn main() {
             t_cmds::is_directory_accessible,
             t_cmds::get_folder_thumb_count,
             // file operations
+            t_cmds::prioritize_raw_preview,
             t_cmds::edit_image,
             t_cmds::copy_edited_image,
             t_cmds::copy_images,

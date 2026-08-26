@@ -175,6 +175,7 @@
 
 <script setup lang="ts">
 import { ref, shallowRef, triggerRef, watch, onMounted, onBeforeUnmount, computed, nextTick } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import { useUIStore } from '@/stores/uiStore';
 import { config, libConfig } from '@/common/config';
 import { SIDEBAR } from '@/common/constants';
@@ -379,7 +380,9 @@ let loadingTimeout: NodeJS.Timeout | null = null;
 
 const activeImageEl = ref<HTMLImageElement | null>(null);
 const currentLoadingId = ref(0);
-const preloadCache = new Map<string, Promise<{ src: string; naturalWidth: number; naturalHeight: number }>>();
+type LoadedImageResource = { src: string; naturalWidth: number; naturalHeight: number };
+type PreloadEntry = { promise: Promise<LoadedImageResource>; pending: boolean };
+const preloadCache = new Map<string, PreloadEntry>();
 
 let resizeObserver: ResizeObserver | null = null;
 const suppressViewportEmit = ref(false);
@@ -503,10 +506,15 @@ function loadImageResource(filePath?: string) {
 
   const cached = preloadCache.get(filePath);
   if (cached) {
-    return cached;
+    if (cached.pending && shouldUseBackendPreview(filePath, Number(props.fileType || 0))) {
+      return invoke('prioritize_raw_preview', { filePath })
+        .catch(() => false)
+        .then(() => cached.promise);
+    }
+    return cached.promise;
   }
 
-  const loadPromise = new Promise<{ src: string; naturalWidth: number; naturalHeight: number }>((resolve, reject) => {
+  const loadPromise = new Promise<LoadedImageResource>((resolve, reject) => {
     let src = '';
 
     const img = new Image();
@@ -563,7 +571,15 @@ function loadImageResource(filePath?: string) {
     img.src = src;
   });
 
-  preloadCache.set(filePath, loadPromise);
+  const entry: PreloadEntry = { promise: loadPromise, pending: true };
+  loadPromise.then(
+    () => { entry.pending = false; },
+    () => {
+      entry.pending = false;
+      if (preloadCache.get(filePath) === entry) preloadCache.delete(filePath);
+    },
+  );
+  preloadCache.set(filePath, entry);
   return loadPromise;
 }
 

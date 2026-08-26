@@ -248,6 +248,10 @@ fn build_libraw() {
 
     let libraw_sources = collect_cpp_sources(&libraw_source.join("src"));
 
+    // Shared by LibRaw, the shim, and runtime linking on macOS.
+    let macos_libomp_prefix =
+        (target_os == "macos").then(|| homebrew_prefix("libomp", &target_arch));
+
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -267,6 +271,9 @@ fn build_libraw() {
             .flag_if_supported("-std=c++17")
             .flag_if_supported("-w");
     }
+
+    apply_openmp_flags(&mut build, &target_os, macos_libomp_prefix.as_deref());
+
     if is_linux_aarch64 {
         // Avoid GCC's AArch64 outline atomics helpers
         // (__aarch64_swp8_sync / __aarch64_ldadd8_sync), which are not
@@ -312,6 +319,10 @@ fn build_libraw() {
     } else {
         shim.flag_if_supported("-std=c++17");
     }
+
+    // Match LibRaw's flags so both see the same LIBRAW_USE_OPENMP gate.
+    apply_openmp_flags(&mut shim, &target_os, macos_libomp_prefix.as_deref());
+
     if is_linux_aarch64 {
         shim.flag_if_supported("-mno-outline-atomics");
     }
@@ -356,6 +367,8 @@ fn build_libraw() {
             _ => {}
         }
     }
+
+    link_openmp_runtime(&target_os, macos_libomp_prefix.as_deref());
 
     // Native clipboard shims for formats that must be published together.
     if target_os == "macos" {
@@ -614,6 +627,110 @@ fn collect_cpp_sources(dir: &Path) -> Vec<PathBuf> {
 
 fn out_dir_path() -> PathBuf {
     PathBuf::from(env::var("OUT_DIR").unwrap())
+}
+
+/// Enables LibRaw's OpenMP-gated code.
+fn apply_openmp_flags(build: &mut cc::Build, target_os: &str, macos_libomp_prefix: Option<&Path>) {
+    match target_os {
+        "windows" => {
+            build.flag("/openmp");
+        }
+        "macos" => {
+            // Apple Clang needs Homebrew's headers/runtime, and LibRaw requires
+            // LIBRAW_FORCE_OPENMP on macOS.
+            let prefix = macos_libomp_prefix.expect("macOS OpenMP prefix must be resolved first");
+            build
+                .flag("-Xpreprocessor")
+                .flag("-fopenmp")
+                .define("LIBRAW_FORCE_OPENMP", None)
+                .include(prefix.join("include"));
+        }
+        "linux" => {
+            // Force libgomp so Clang builds match the deb/rpm runtime dependency.
+            // Fail rather than silently building LibRaw without OpenMP.
+            if build.get_compiler().is_like_clang() {
+                build.flag("-fopenmp=libgomp");
+            } else {
+                build.flag("-fopenmp");
+            }
+        }
+        // Other targets remain single-threaded and link no OpenMP runtime.
+        _ => {}
+    }
+}
+
+/// Links the runtime selected by [`apply_openmp_flags`].
+fn link_openmp_runtime(target_os: &str, macos_libomp_prefix: Option<&Path>) {
+    match target_os {
+        "windows" => {
+            // Supplied by the VC++ redistributable.
+            println!("cargo:rustc-link-lib=vcomp");
+        }
+        "macos" => {
+            // Pass the archive directly so ld64 cannot prefer Homebrew's dylib,
+            // which would add a runtime path unavailable on user machines.
+            let prefix = macos_libomp_prefix.expect("macOS OpenMP prefix must be resolved first");
+            let archive = prefix.join("lib/libomp.a");
+            if !archive.exists() {
+                panic!(
+                    "Static OpenMP runtime not found at {}. Install it with: brew install libomp",
+                    archive.display()
+                );
+            }
+            println!("cargo:rustc-link-arg={}", archive.display());
+        }
+        "linux" => {
+            // Keep aligned with Linux package dependencies and compiler flags.
+            println!("cargo:rustc-link-lib=gomp");
+        }
+        _ => {}
+    }
+}
+
+/// Resolves the target architecture's Homebrew prefix. `brew --prefix` is used
+/// only for native builds to avoid selecting a wrong-architecture archive.
+fn homebrew_prefix(formula: &str, target_arch: &str) -> PathBuf {
+    let override_var = format!("LAP_BREW_PREFIX_{}", formula.to_uppercase());
+    println!("cargo:rerun-if-env-changed={override_var}");
+    if let Ok(prefix) = env::var(&override_var) {
+        let path = PathBuf::from(prefix.trim());
+        if path.exists() {
+            return path;
+        }
+        panic!(
+            "{override_var} points at {}, which does not exist",
+            path.display()
+        );
+    }
+
+    if target_arch == env::consts::ARCH {
+        if let Ok(output) = Command::new("brew").args(["--prefix", formula]).output() {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    let path = PathBuf::from(stdout.trim());
+                    if path.exists() {
+                        return path;
+                    }
+                }
+            }
+        }
+    }
+
+    let default_root = match target_arch {
+        "aarch64" => "/opt/homebrew/opt",
+        _ => "/usr/local/opt",
+    };
+    let candidate = PathBuf::from(default_root).join(formula);
+    if candidate.exists() {
+        return candidate;
+    }
+
+    panic!(
+        "Could not locate the Homebrew formula '{formula}' for {target_arch} at \
+         {} (needed to build LibRaw with OpenMP support). Install it with: \
+         brew install {formula} — or point {override_var} at a {target_arch} prefix.",
+        candidate.display()
+    );
 }
 
 fn log_library_search_failure(binary_dir: &Path, library_name: &str) {

@@ -154,11 +154,12 @@ Requirements: Node.js 20+, pnpm, Rust stable.
 ```bash
 # macOS system deps
 xcode-select --install
-brew install nasm pkg-config autoconf automake libtool cmake
+brew install nasm pkg-config autoconf automake libtool cmake libomp
 
 # Linux system deps
 # sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
 #   patchelf nasm clang pkg-config autoconf automake libtool cmake
+# (building with CC=clang also needs libomp-dev for omp.h)
 
 # Clone and build
 git clone --recursive https://github.com/julyx10/lap.git

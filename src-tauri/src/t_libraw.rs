@@ -55,7 +55,7 @@ unsafe extern "C" {
         height: *mut u32,
         flip: *mut c_int,
     ) -> c_int;
-    fn lap_libraw_get_meta(raw: *mut c_void, out: *mut LapLibRawMeta) -> c_int;
+    fn lap_libraw_get_meta(raw: *mut c_void, out: *mut LapLibRawMeta, max_threads: c_int) -> c_int;
     fn lap_libraw_get_thumbnail_count(raw: *mut c_void) -> c_int;
     fn lap_libraw_extract_thumbnail(
         raw: *mut c_void,
@@ -66,6 +66,7 @@ unsafe extern "C" {
         raw: *mut c_void,
         half_size: c_int,
         strict_data_error: c_int,
+        max_threads: c_int,
         out: *mut LapLibRawImage,
     ) -> c_int;
     fn lap_libraw_free_buffer(data: *mut u8);
@@ -281,7 +282,8 @@ impl RawHandle {
             max_ap_min_focal: 0.0,
             max_ap_max_focal: 0.0,
         };
-        let ret = unsafe { lap_libraw_get_meta(self.raw, &mut out) };
+        // Imports extract metadata concurrently, so keep each extraction single-threaded.
+        let ret = unsafe { lap_libraw_get_meta(self.raw, &mut out, 1) };
         if ret != 0 {
             return Err(libraw_error(ret, "Failed to extract RAW metadata"));
         }
@@ -370,7 +372,7 @@ impl RawHandle {
         thumbs
     }
 
-    fn render_preview(&mut self) -> Result<RawImageBlob, String> {
+    fn render_preview(&mut self, max_threads: c_int) -> Result<RawImageBlob, String> {
         let mut out = LapLibRawImage {
             data: std::ptr::null_mut(),
             len: 0,
@@ -382,7 +384,7 @@ impl RawHandle {
             flip: 0,
         };
 
-        let ret = unsafe { lap_libraw_render_preview(self.raw, 0, 0, &mut out) };
+        let ret = unsafe { lap_libraw_render_preview(self.raw, 0, 0, max_threads, &mut out) };
         if ret != 0 {
             return Err(libraw_error(ret, "Failed to process RAW preview"));
         }
@@ -448,7 +450,7 @@ fn format_shutter_speed(shutter: f32) -> String {
 
 fn render_processed_preview(file_path: &str, max_edge: u32) -> Result<Vec<u8>, String> {
     let mut raw = RawHandle::open(file_path)?;
-    let rendered = raw.render_preview()?;
+    let rendered = raw.render_preview(crate::t_cpu::raw_preview_threads() as c_int)?;
     let image = decode_processed_image(&rendered)?;
     let image = if max_edge > 0 {
         image.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3)
@@ -526,7 +528,7 @@ pub fn get_raw_thumbnail(file_path: &str, thumbnail_size: u32) -> Result<Option<
         flip: 0,
     };
 
-    let ret = unsafe { lap_libraw_render_preview(raw.raw, 1, 1, &mut out) };
+    let ret = unsafe { lap_libraw_render_preview(raw.raw, 1, 1, 1, &mut out) };
     if ret == 0 && !out.data.is_null() && out.len > 0 {
         // Copy C buffer into Rust Vec, then free the C allocation immediately.
         let data = unsafe { std::slice::from_raw_parts(out.data, out.len as usize).to_vec() };

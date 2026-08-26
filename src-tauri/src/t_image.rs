@@ -24,7 +24,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -812,12 +812,7 @@ fn get_jpeg_orientation_from_bytes(data: &[u8]) -> i32 {
         .unwrap_or(1)
 }
 
-pub fn get_raw_preview_image(file_path: &str) -> Result<Option<Vec<u8>>, String> {
-    // Primary: LibRaw handles extraction and rotation
-    if let Ok(Some(data)) = t_libraw::get_raw_preview_image(file_path) {
-        return Ok(Some(data));
-    }
-
+fn raw_preview_fallback(file_path: &str) -> Result<Option<Vec<u8>>, String> {
     // Fallback: EXIF-based embedded JPEG extraction
     if let Ok(Some(preview)) = select_embedded_jpeg_for_preview(file_path) {
         let image = image::load_from_memory(&preview)
@@ -952,6 +947,8 @@ pub struct EditParams {
 
 /// edit an image and save to dest file
 pub async fn edit_image(params: EditParams) -> bool {
+    let _pause = crate::t_cpu::pause_background_work();
+
     if let Ok(img) = get_edited_image(&params).await {
         let path = Path::new(&params.dest_file_path);
         let format = match params.output_format.as_str() {
@@ -1324,7 +1321,9 @@ async fn get_generated_preview_bytes(file_path: &str) -> Result<Option<Vec<u8>>,
     let file_type = t_utils::get_file_type(file_path).unwrap_or(0);
 
     if file_type == 3 {
-        return get_raw_preview_image(file_path);
+        return resolve_raw_preview(file_path, None)
+            .await
+            .map_err(RawPreviewError::into_message);
     }
 
     if t_jxl::is_jxl_path(file_path) {
@@ -1332,9 +1331,10 @@ async fn get_generated_preview_bytes(file_path: &str) -> Result<Option<Vec<u8>>,
     }
 
     if crate::t_libraw::is_tiff_path(file_path) {
-        return match get_raw_preview_image(file_path) {
-            Ok(Some(data)) => Ok(Some(data)),
-            _ => {
+        return match resolve_raw_preview(file_path, None).await {
+            Ok(data) => Ok(data),
+            Err(RawPreviewError::Superseded(message)) => Err(message),
+            Err(RawPreviewError::Failed(_)) => {
                 #[cfg(target_os = "macos")]
                 {
                     get_thumbnail_with_sips(file_path, 4096)
@@ -1367,6 +1367,8 @@ async fn get_generated_preview_bytes(file_path: &str) -> Result<Option<Vec<u8>>,
 }
 
 async fn clipboard_preview_png(file_paths: &[String]) -> Option<Vec<u8>> {
+    let _pause = crate::t_cpu::pause_background_work();
+
     for file_path in file_paths {
         let file_type = t_utils::get_file_type(file_path).unwrap_or(0);
         if file_type != 1 && file_type != 3 {
@@ -1415,6 +1417,8 @@ pub async fn copy_files_to_clipboard(
 
 /// copy an edited image to clipboard
 pub async fn copy_edited_image_to_clipboard(params: EditParams) -> bool {
+    let _pause = crate::t_cpu::pause_background_work();
+
     if let Ok(img) = get_edited_image(&params).await {
         return copy_image_to_clipboard(img);
     }
@@ -1700,6 +1704,12 @@ impl FileImageResultCache {
         Some(entry.data.clone())
     }
 
+    fn contains(&self, file_path: &str, signature: (u64, u128)) -> bool {
+        self.entries
+            .get(file_path)
+            .is_some_and(|entry| entry.signature == signature)
+    }
+
     fn insert(&mut self, file_path: String, signature: (u64, u128), data: Vec<u8>) {
         self.entries
             .insert(file_path.clone(), FileImageCacheEntry { signature, data });
@@ -1717,6 +1727,259 @@ impl FileImageResultCache {
 static FILE_IMAGE_RESULT_CACHE: Lazy<Mutex<FileImageResultCache>> =
     Lazy::new(|| Mutex::new(FileImageResultCache::new()));
 
+const MAX_RAW_PREVIEW_REQUESTS: usize = 4;
+
+#[derive(Clone)]
+enum RawPreviewOutcome {
+    Resolved(Result<Option<Vec<u8>>, String>),
+    Superseded,
+}
+
+enum RawPreviewError {
+    Superseded(String),
+    Failed(String),
+}
+
+impl RawPreviewError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Superseded(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
+struct RawPreviewRequest {
+    file_path: String,
+    cache_signature: Option<(u64, u128)>,
+    result_txs: Vec<tokio::sync::oneshot::Sender<RawPreviewOutcome>>,
+}
+
+impl RawPreviewRequest {
+    fn can_join(&self, file_path: &str, cache_signature: Option<(u64, u128)>) -> bool {
+        self.file_path == file_path
+            && (self.cache_signature.is_none()
+                || cache_signature.is_none()
+                || self.cache_signature == cache_signature)
+    }
+
+    fn finish(self, outcome: RawPreviewOutcome) {
+        for result_tx in self.result_txs {
+            let _ = result_tx.send(outcome.clone());
+        }
+    }
+}
+
+#[derive(Default)]
+struct RawPreviewQueueState {
+    active: Option<RawPreviewRequest>,
+    /// Oldest at the front, next request at the back.
+    pending: Vec<RawPreviewRequest>,
+}
+
+impl RawPreviewQueueState {
+    /// Joins active duplicates, promotes pending duplicates, and returns any
+    /// evicted oldest request.
+    fn enqueue(&mut self, mut request: RawPreviewRequest) -> Option<RawPreviewRequest> {
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.can_join(&request.file_path, request.cache_signature))
+        {
+            active.result_txs.append(&mut request.result_txs);
+            return None;
+        }
+
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.file_path == request.file_path)
+        {
+            let mut pending = self.pending.remove(index);
+            if request.cache_signature.is_some() {
+                pending.cache_signature = request.cache_signature;
+            }
+            pending.result_txs.append(&mut request.result_txs);
+            self.pending.push(pending);
+            return None;
+        }
+
+        let pending_capacity = MAX_RAW_PREVIEW_REQUESTS - usize::from(self.active.is_some());
+        let evicted =
+            (self.pending.len() >= pending_capacity).then(|| self.pending.remove(0));
+        self.pending.push(request);
+        evicted
+    }
+
+    fn prioritize(&mut self, file_path: &str) -> bool {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.file_path == file_path)
+        {
+            let request = self.pending.remove(index);
+            self.pending.push(request);
+            return true;
+        }
+
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.file_path == file_path)
+    }
+
+    fn start_next(&mut self) -> Option<(String, Option<(u64, u128)>)> {
+        debug_assert!(self.active.is_none());
+        let request = self.pending.pop()?;
+        let work = (request.file_path.clone(), request.cache_signature);
+        self.active = Some(request);
+        Some(work)
+    }
+}
+
+struct RawPreviewQueue {
+    state: Mutex<RawPreviewQueueState>,
+    request_available: Condvar,
+}
+
+impl RawPreviewQueue {
+    fn submit(&self, request: RawPreviewRequest) {
+        let evicted = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.enqueue(request)
+        };
+
+        if let Some(evicted) = evicted {
+            // Do not retry an evicted request through another expensive path.
+            evicted.finish(RawPreviewOutcome::Superseded);
+        }
+        self.request_available.notify_one();
+    }
+
+    fn prioritize(&self, file_path: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prioritize(file_path)
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let (file_path, cache_signature) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while state.pending.is_empty() {
+                    state = self
+                        .request_available
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                state.start_next().expect("pending RAW preview disappeared")
+            };
+
+            // Keep the worker alive if Rust-side decoding panics.
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                decode_and_cache_raw_preview(&file_path, cache_signature)
+            }))
+            .unwrap_or_else(|_| {
+                eprintln!("Panic caught while decoding RAW preview: {}", file_path);
+                Err(format!("RAW preview decoder panicked: {}", file_path))
+            });
+
+            let completed = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.active.take()
+            };
+            if let Some(completed) = completed {
+                completed.finish(RawPreviewOutcome::Resolved(result));
+            }
+        }
+    }
+}
+
+fn decode_and_cache_raw_preview(
+    file_path: &str,
+    cache_signature: Option<(u64, u128)>,
+) -> Result<Option<Vec<u8>>, String> {
+    // It may have been cached while this request waited.
+    if let Some(signature) = cache_signature {
+        if let Ok(mut cache) = FILE_IMAGE_RESULT_CACHE.lock() {
+            if let Some(cached) = cache.get(file_path, signature) {
+                return Ok(Some(cached));
+            }
+        }
+    }
+
+    let decoded = match t_libraw::get_raw_preview_image(file_path) {
+        Ok(Some(decoded)) => Some(decoded),
+        _ => raw_preview_fallback(file_path)?,
+    };
+
+    if let (Some(signature), Some(decoded)) = (cache_signature, decoded.as_ref()) {
+        if let Ok(mut cache) = FILE_IMAGE_RESULT_CACHE.lock() {
+            cache.insert(file_path.to_string(), signature, decoded.clone());
+        }
+    }
+
+    Ok(decoded)
+}
+
+/// Four-request LIFO scheduler: the active decode completes while up to three
+/// wait, newest first. Duplicate pending requests are promoted.
+static RAW_PREVIEW_QUEUE: Lazy<Arc<RawPreviewQueue>> = Lazy::new(|| {
+    let queue = Arc::new(RawPreviewQueue {
+        state: Mutex::new(RawPreviewQueueState::default()),
+        request_available: Condvar::new(),
+    });
+    let worker = Arc::clone(&queue);
+
+    std::thread::Builder::new()
+        .name("raw-decoder".to_string())
+        // Extra stack headroom for stack-heavy LibRaw decoders.
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || worker.run())
+        .expect("Failed to spawn the RAW decoder thread");
+
+    queue
+});
+
+/// Promotes a pending preview when the UI reuses its unresolved promise.
+pub fn prioritize_raw_preview(file_path: &str) -> bool {
+    Lazy::get(&RAW_PREVIEW_QUEUE).is_some_and(|queue| queue.prioritize(file_path))
+}
+
+/// Runs the RAW/TIFF preview pipeline through the LIFO worker so each active
+/// request completes before the next begins.
+async fn resolve_raw_preview(
+    file_path: &str,
+    cache_signature: Option<(u64, u128)>,
+) -> Result<Option<Vec<u8>>, RawPreviewError> {
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    RAW_PREVIEW_QUEUE.submit(RawPreviewRequest {
+        file_path: file_path.to_string(),
+        cache_signature,
+        result_txs: vec![result_tx],
+    });
+
+    match result_rx.await {
+        Ok(RawPreviewOutcome::Resolved(result)) => result.map_err(RawPreviewError::Failed),
+        Ok(RawPreviewOutcome::Superseded) => Err(RawPreviewError::Superseded(format!(
+            "RAW preview request superseded: {}",
+            file_path
+        ))),
+        Err(error) => Err(RawPreviewError::Failed(format!(
+            "RAW preview worker stopped before resolving {}: {}",
+            file_path, error
+        ))),
+    }
+}
+
 fn get_file_signature(file_path: &str) -> Result<(u64, u128), String> {
     let metadata = fs::metadata(file_path)
         .map_err(|e| format!("Failed to read file metadata for cache: {}", e))?;
@@ -1730,6 +1993,9 @@ fn get_file_signature(file_path: &str) -> Result<(u64, u128), String> {
 }
 
 pub async fn get_file_image_bytes_cached(file_path: &str) -> Result<Vec<u8>, String> {
+    // Pause at request entry so queued previews and every decoder branch are covered.
+    let _pause = crate::t_cpu::pause_background_work();
+
     let file_type = t_utils::get_file_type(file_path).unwrap_or(0);
     let cache_signature = if should_generate_preview_for_file(file_path, file_type) {
         Some(get_file_signature(file_path)?)
@@ -1746,7 +2012,9 @@ pub async fn get_file_image_bytes_cached(file_path: &str) -> Result<Vec<u8>, Str
     }
 
     let image_data = if file_type == 3 {
-        get_raw_preview_image(file_path)?
+        resolve_raw_preview(file_path, cache_signature)
+            .await
+            .map_err(RawPreviewError::into_message)?
             .ok_or_else(|| format!("Failed to resolve RAW preview image: {}", file_path))?
     } else if t_jxl::is_jxl_path(file_path) {
         t_jxl::get_jxl_preview_image(file_path, 4096)?
@@ -1767,8 +2035,9 @@ pub async fn get_file_image_bytes_cached(file_path: &str) -> Result<Vec<u8>, Str
         get_image_thumbnail(file_path, get_image_orientation(file_path), 4096)?
             .ok_or_else(|| format!("Failed to resolve AVIF preview image: {}", file_path))?
     } else if crate::t_libraw::is_tiff_path(file_path) {
-        match get_raw_preview_image(file_path) {
+        match resolve_raw_preview(file_path, cache_signature).await {
             Ok(Some(data)) => data,
+            Err(RawPreviewError::Superseded(message)) => return Err(message),
             _ => tokio::fs::read(file_path)
                 .await
                 .map_err(|e| format!("Failed to read the image: {}", e))?,
@@ -1781,9 +2050,150 @@ pub async fn get_file_image_bytes_cached(file_path: &str) -> Result<Vec<u8>, Str
 
     if let Some(signature) = cache_signature {
         if let Ok(mut cache) = FILE_IMAGE_RESULT_CACHE.lock() {
-            cache.insert(file_path.to_string(), signature, image_data.clone());
+            // RAW/TIFF decoding may already have populated the cache.
+            if !cache.contains(file_path, signature) {
+                cache.insert(file_path.to_string(), signature, image_data.clone());
+            }
         }
     }
 
     Ok(image_data)
+}
+
+#[cfg(test)]
+mod raw_preview_queue_tests {
+    use super::*;
+
+    fn request(
+        file_path: &str,
+    ) -> (
+        RawPreviewRequest,
+        tokio::sync::oneshot::Receiver<RawPreviewOutcome>,
+    ) {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        (
+            RawPreviewRequest {
+                file_path: file_path.to_string(),
+                cache_signature: None,
+                result_txs: vec![result_tx],
+            },
+            result_rx,
+        )
+    }
+
+    #[test]
+    fn pending_previews_run_newest_first_after_active_completes() {
+        let mut state = RawPreviewQueueState::default();
+        state.active = Some(request("1").0);
+        for file_path in ["2", "3", "4"] {
+            assert!(state.enqueue(request(file_path).0).is_none());
+        }
+
+        state.active.take();
+        let mut order = Vec::new();
+        while let Some((file_path, _)) = state.start_next() {
+            order.push(file_path);
+            state.active.take();
+        }
+
+        assert_eq!(order, ["4", "3", "2"]);
+    }
+
+    #[test]
+    fn repeated_pending_preview_is_promoted_and_coalesced() {
+        let mut state = RawPreviewQueueState::default();
+        state.active = Some(request("1").0);
+        for file_path in ["2", "3", "4"] {
+            state.enqueue(request(file_path).0);
+        }
+
+        state.enqueue(request("3").0);
+
+        assert_eq!(
+            state
+                .pending
+                .iter()
+                .map(|request| request.file_path.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "4", "3"]
+        );
+        assert_eq!(state.pending.last().unwrap().result_txs.len(), 2);
+    }
+
+    #[test]
+    fn pending_preview_can_be_prioritized_without_another_request() {
+        let mut state = RawPreviewQueueState::default();
+        state.active = Some(request("1").0);
+        for file_path in ["2", "3", "4"] {
+            state.enqueue(request(file_path).0);
+        }
+
+        assert!(state.prioritize("3"));
+
+        assert_eq!(
+            state
+                .pending
+                .iter()
+                .map(|request| request.file_path.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "4", "3"]
+        );
+        assert_eq!(state.pending.last().unwrap().result_txs.len(), 1);
+    }
+
+    #[test]
+    fn pending_preview_uses_the_newest_file_signature_without_duplication() {
+        let mut state = RawPreviewQueueState::default();
+        state.active = Some(request("1").0);
+
+        let mut old = request("2").0;
+        old.cache_signature = Some((10, 100));
+        state.enqueue(old);
+
+        let mut new = request("2").0;
+        new.cache_signature = Some((20, 200));
+        state.enqueue(new);
+
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].cache_signature, Some((20, 200)));
+        assert_eq!(state.pending[0].result_txs.len(), 2);
+    }
+
+    #[test]
+    fn repeated_active_preview_joins_the_in_flight_decode() {
+        let mut state = RawPreviewQueueState::default();
+        state.active = Some(request("1").0);
+
+        assert!(state.enqueue(request("1").0).is_none());
+
+        assert!(state.pending.is_empty());
+        assert_eq!(state.active.as_ref().unwrap().result_txs.len(), 2);
+    }
+
+    #[test]
+    fn full_queue_supersedes_the_oldest_pending_preview() {
+        let mut state = RawPreviewQueueState::default();
+        state.active = Some(request("1").0);
+        let mut oldest_result_rx = None;
+        for file_path in ["2", "3", "4"] {
+            let (request, result_rx) = request(file_path);
+            if file_path == "2" {
+                oldest_result_rx = Some(result_rx);
+            }
+            assert!(state.enqueue(request).is_none());
+        }
+
+        let evicted = state.enqueue(request("5").0).unwrap();
+        assert_eq!(evicted.file_path, "2");
+        evicted.finish(RawPreviewOutcome::Superseded);
+
+        assert!(matches!(
+            oldest_result_rx.unwrap().try_recv(),
+            Ok(RawPreviewOutcome::Superseded)
+        ));
+        assert_eq!(
+            state.pending.len() + usize::from(state.active.is_some()),
+            MAX_RAW_PREVIEW_REQUESTS
+        );
+    }
 }
