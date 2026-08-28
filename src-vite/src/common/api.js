@@ -418,16 +418,17 @@ export async function editAlbum(albumId, newName, newDespription) {
 
 // remove an album
 export async function removeAlbum(albumId) {
+  console.log('Removing album', albumId);
   try {
     const removedAlbum = await invoke('remove_album', { id: albumId });
     console.log('remove_album', removedAlbum);
-    if (removedAlbum) {
-      return removedAlbum;
-    }
+    // Zero rows is still a successful, idempotent removal. It can happen when
+    // the database delete succeeded previously but the frontend stayed stale.
+    return removedAlbum;
   } catch (error) {
-    console.log('Failed to remove album:', error);
+    console.error('Failed to remove album:', error);
+    throw error;
   }
-  return null;
 }
 
 // open an external URL or deep link

@@ -257,12 +257,14 @@
     <MessageBox
       v-if="showRemoveAlbumMsgbox"
       :title="$t('msgbox.remove_album.title')"
-      :message="$t('msgbox.remove_album.content', { album: selectedAlbum?.name })"
+      :message="$t('msgbox.remove_album.content', { album: albumToRemove?.name })"
       :OkText="$t('msgbox.remove_album.ok')"
       :cancelText="$t('msgbox.cancel')"
       :warningOk="true"
+      :errorMessage="removeAlbumError"
       @ok="clickRemoveAlbum"
-      @cancel="showRemoveAlbumMsgbox = false"
+      @cancel="cancelRemoveAlbum"
+      @reset="removeAlbumError = ''"
     />
   </div>
 </template>
@@ -353,6 +355,9 @@ const albumListRootRef = ref<HTMLElement | null>(null);
 // message boxes
 const showAlbumEdit = ref(false);           // show edit album
 const showRemoveAlbumMsgbox = ref(false);   // show remove album
+const albumToRemove = ref<Album | null>(null);
+const isRemovingAlbum = ref(false);
+const removeAlbumError = ref('');
 
 const albums = ref<Album[]>([]);
 const albumCovers = ref<Record<number, string>>({});
@@ -575,7 +580,6 @@ function handleAlbumContextMenu(album: Album, event: MouseEvent) {
 const getAlbumById = (id: number) =>
   albums.value.find(album => Number(album.id) === Number(id));
 const isReorderingAlbum = (album: Album) => Number(album.id) === reorderingAlbumId.value;
-const selectedAlbum = computed(() => getAlbumById(selection.albumId.value)) || {};
 const editingAlbum = computed(() => getAlbumById(editingAlbumId.value));
 const isAlbumQueued = (albumId: number) =>
   getAlbumQueueIndex(albumId, libConfig.index.albumQueue as any[]) >= 0;
@@ -672,6 +676,8 @@ const getMoreMenuItems = async (album: any) => {
       label: localeMsg.value.menu.album.remove,
       icon: IconRemove,
       action: () => {
+        albumToRemove.value = album;
+        removeAlbumError.value = '';
         showRemoveAlbumMsgbox.value = true;
       }
     },
@@ -1016,15 +1022,23 @@ const clickCancelIndexAlbum = async (albumId: number) => {
 
 /// Remove an album from the list
 const clickRemoveAlbum = async () => {
-  const albumId = selection.albumId.value;
-  const removedAlbumIndex = albums.value.findIndex(album => Number(album.id) === Number(albumId));
-  if (albumId > 0 && isAlbumScanning(albumId)) {
-    await clickCancelIndexAlbum(albumId);
+  if (isRemovingAlbum.value) return;
+  const albumId = Number(albumToRemove.value?.id || 0);
+  if (albumId <= 0) {
+    cancelRemoveAlbum();
+    return;
   }
+  console.log('Album removal confirmed', albumId);
+  isRemovingAlbum.value = true;
+  const removedAlbumIndex = albums.value.findIndex(album => Number(album.id) === Number(albumId));
+  try {
+    if (isAlbumScanning(albumId)) {
+      await clickCancelIndexAlbum(albumId);
+    }
 
-  const removedAlbum = await removeAlbum(selection.albumId.value);
-  if(removedAlbum) {
+    await removeAlbum(albumId);
     showRemoveAlbumMsgbox.value = false;
+    albumToRemove.value = null;
 
     // Keep scan state consistent when the removed album was queued or paused.
     libConfig.index.albumQueue = (libConfig.index.albumQueue as any[]).filter(
@@ -1045,8 +1059,8 @@ const clickRemoveAlbum = async () => {
     syncIndexStatus();
 
     // remove the album from the list
-    albums.value = albums.value.filter(album => album.id !== albumId);
-    if (reorderingAlbumId.value === albumId) {
+    albums.value = albums.value.filter(album => Number(album.id) !== albumId);
+    if (Number(reorderingAlbumId.value) === albumId) {
       reorderingAlbumId.value = null;
     }
     showAlbumEdit.value = false; // Close the edit dialog if it's open
@@ -1062,7 +1076,18 @@ const clickRemoveAlbum = async () => {
     } else {
       selection.resetSelection();
     }
+  } catch (error) {
+    removeAlbumError.value = String(error);
+  } finally {
+    isRemovingAlbum.value = false;
   }
+};
+
+const cancelRemoveAlbum = () => {
+  if (isRemovingAlbum.value) return;
+  showRemoveAlbumMsgbox.value = false;
+  albumToRemove.value = null;
+  removeAlbumError.value = '';
 };
 
 /// click a album to select it

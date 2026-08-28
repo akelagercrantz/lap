@@ -416,12 +416,22 @@ pub async fn remove_album(state: State<'_, IndexCancellation>, id: i64) -> Resul
     let library_id = crate::t_config::load_app_config()
         .map(|c| c.current_library_id)
         .unwrap_or_else(|_| "default".to_string());
-    let album_cache_dir = crate::t_config::get_app_cache_dir()
-        .map(|dir| dir.join(library_id).join(id.to_string()))
-        .map_err(|e| format!("Error while resolving album thumbnail cache path: {}", e))?;
-    if album_cache_dir.exists() {
-        std::fs::remove_dir_all(&album_cache_dir)
-            .map_err(|e| format!("Error while removing album thumbnail cache: {}", e))?;
+    match crate::t_config::get_app_cache_dir() {
+        Ok(cache_dir) => {
+            let album_cache_dir = cache_dir.join(library_id).join(id.to_string());
+            if album_cache_dir.exists() {
+                if let Err(error) = std::fs::remove_dir_all(&album_cache_dir) {
+                    eprintln!(
+                        "Album {} was removed, but its thumbnail cache could not be deleted: {}",
+                        id, error
+                    );
+                }
+            }
+        }
+        Err(error) => eprintln!(
+            "Album {} was removed, but its thumbnail cache path could not be resolved: {}",
+            id, error
+        ),
     }
 
     Ok(result)
