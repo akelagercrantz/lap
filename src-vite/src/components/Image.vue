@@ -635,8 +635,11 @@ function clearStalePreloadEntries(activeFilePath?: string, nextFilePath?: string
   if (activeFilePath) keep.add(activeFilePath);
   if (nextFilePath) keep.add(nextFilePath);
 
-  for (const key of preloadCache.keys()) {
-    if (!keep.has(key)) {
+  for (const [key, entry] of preloadCache) {
+    // Keep unresolved loads even after they leave the current/next window.
+    // Navigating back can then reuse and prioritize the same backend request
+    // instead of starting a duplicate while the original is still queued.
+    if (!keep.has(key) && !entry.pending) {
       preloadCache.delete(key);
     }
   }

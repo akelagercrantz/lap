@@ -62,11 +62,16 @@ unsafe extern "C" {
         index: c_int,
         out: *mut LapLibRawImage,
     ) -> c_int;
-    fn lap_libraw_render_preview(
+    fn lap_libraw_unpack_preview(
         raw: *mut c_void,
         half_size: c_int,
         strict_data_error: c_int,
         max_threads: c_int,
+    ) -> c_int;
+    fn lap_libraw_process_preview(raw: *mut c_void, strict_data_error: c_int) -> c_int;
+    fn lap_libraw_make_preview_image(
+        raw: *mut c_void,
+        strict_data_error: c_int,
         out: *mut LapLibRawImage,
     ) -> c_int;
     fn lap_libraw_free_buffer(data: *mut u8);
@@ -86,6 +91,7 @@ struct RawImageBlob {
 struct RawHandle {
     raw: *mut c_void,
     _bytes: Vec<u8>,
+    file_path: String,
 }
 
 impl Drop for RawHandle {
@@ -101,7 +107,17 @@ fn file_extension(file_path: &str) -> Option<String> {
         .map(|ext| ext.to_ascii_lowercase())
 }
 
-fn encode_as_jpeg(img: &DynamicImage) -> Result<Vec<u8>, String> {
+fn encode_as_jpeg(
+    img: &DynamicImage,
+    file_path: &str,
+    source: &'static str,
+) -> Result<Vec<u8>, String> {
+    let _zone = crate::t_trace::zone!(
+        "jpeg_encode",
+        "file={file_path}, source={source}, width={}, height={}",
+        img.width(),
+        img.height()
+    );
     crate::t_jpeg::encode_rgb8(&img.to_rgb8(), 85)
         .map_err(|e| format!("Failed to encode image as JPEG: {}", e))
 }
@@ -221,23 +237,39 @@ fn libraw_error(code: i32, context: &str) -> String {
 }
 
 impl RawHandle {
-    fn open(file_path: &str) -> Result<Self, String> {
-        let bytes = fs::read(file_path).map_err(|e| format!("Failed to read RAW file: {}", e))?;
+    fn open(file_path: &str, purpose: &'static str) -> Result<Self, String> {
+        let bytes = {
+            let zone =
+                crate::t_trace::zone!("raw_file_read", "file={file_path}, purpose={purpose}");
+            let bytes =
+                fs::read(file_path).map_err(|e| format!("Failed to read RAW file: {}", e))?;
+            zone.emit_value(bytes.len() as u64);
+            bytes
+        };
         let mut err = 0;
-        let raw = unsafe { lap_libraw_open_buffer(bytes.as_ptr(), bytes.len(), &mut err) };
+        let raw = {
+            let _zone = crate::t_trace::zone!("libraw_open", "file={file_path}, purpose={purpose}");
+            unsafe { lap_libraw_open_buffer(bytes.as_ptr(), bytes.len(), &mut err) }
+        };
         if raw.is_null() {
             return Err(libraw_error(err, "Failed to open RAW file with LibRaw"));
         }
 
-        Ok(Self { raw, _bytes: bytes })
+        Ok(Self {
+            raw,
+            _bytes: bytes,
+            file_path: file_path.to_string(),
+        })
     }
 
     fn dimensions(&self) -> Result<(u32, u32), String> {
         let mut width = 0;
         let mut height = 0;
         let mut flip = 0;
-        let ret =
-            unsafe { lap_libraw_get_dimensions(self.raw, &mut width, &mut height, &mut flip) };
+        let ret = {
+            let _zone = crate::t_trace::zone!("libraw_dimensions", "file={}", self.file_path);
+            unsafe { lap_libraw_get_dimensions(self.raw, &mut width, &mut height, &mut flip) }
+        };
         if ret != 0 {
             return Err(libraw_error(ret, "Failed to resolve RAW dimensions"));
         }
@@ -251,8 +283,10 @@ impl RawHandle {
         let mut width = 0;
         let mut height = 0;
         let mut flip = 0;
-        let ret =
-            unsafe { lap_libraw_get_dimensions(self.raw, &mut width, &mut height, &mut flip) };
+        let ret = {
+            let _zone = crate::t_trace::zone!("libraw_dimensions", "file={}", self.file_path);
+            unsafe { lap_libraw_get_dimensions(self.raw, &mut width, &mut height, &mut flip) }
+        };
         if ret != 0 {
             return Err(libraw_error(ret, "Failed to resolve RAW dimensions"));
         }
@@ -283,7 +317,14 @@ impl RawHandle {
             max_ap_max_focal: 0.0,
         };
         // Imports extract metadata concurrently, so keep each extraction single-threaded.
-        let ret = unsafe { lap_libraw_get_meta(self.raw, &mut out, 1) };
+        let ret = {
+            let _zone = crate::t_trace::zone!(
+                "libraw_metadata_unpack",
+                "file={}, max_threads=1",
+                self.file_path
+            );
+            unsafe { lap_libraw_get_meta(self.raw, &mut out, 1) }
+        };
         if ret != 0 {
             return Err(libraw_error(ret, "Failed to extract RAW metadata"));
         }
@@ -372,7 +413,12 @@ impl RawHandle {
         thumbs
     }
 
-    fn render_preview(&mut self, max_threads: c_int) -> Result<RawImageBlob, String> {
+    fn render_preview(
+        &mut self,
+        half_size: c_int,
+        strict_data_error: c_int,
+        max_threads: c_int,
+    ) -> Result<RawImageBlob, String> {
         let mut out = LapLibRawImage {
             data: std::ptr::null_mut(),
             len: 0,
@@ -384,14 +430,53 @@ impl RawHandle {
             flip: 0,
         };
 
-        let ret = unsafe { lap_libraw_render_preview(self.raw, 0, 0, max_threads, &mut out) };
+        let ret = {
+            let _zone = crate::t_trace::zone!(
+                "libraw_unpack",
+                "file={}, half_size={half_size}, strict_data_error={strict_data_error}, max_threads={max_threads}",
+                self.file_path
+            );
+            unsafe {
+                lap_libraw_unpack_preview(self.raw, half_size, strict_data_error, max_threads)
+            }
+        };
+        if ret != 0 {
+            return Err(libraw_error(ret, "Failed to unpack RAW preview"));
+        }
+
+        let ret = {
+            let _zone = crate::t_trace::zone!(
+                "libraw_dcraw_process",
+                "file={}, strict_data_error={strict_data_error}",
+                self.file_path
+            );
+            unsafe { lap_libraw_process_preview(self.raw, strict_data_error) }
+        };
         if ret != 0 {
             return Err(libraw_error(ret, "Failed to process RAW preview"));
+        }
+
+        let ret = {
+            let _zone = crate::t_trace::zone!(
+                "libraw_make_mem_image",
+                "file={}, strict_data_error={strict_data_error}",
+                self.file_path
+            );
+            unsafe { lap_libraw_make_preview_image(self.raw, strict_data_error, &mut out) }
+        };
+        if ret != 0 {
+            return Err(libraw_error(ret, "Failed to materialize RAW preview"));
         }
 
         let data = if out.data.is_null() || out.len == 0 {
             Vec::new()
         } else {
+            let _zone = crate::t_trace::zone!(
+                "raw_buffer_copy",
+                "file={}, bytes={}",
+                self.file_path,
+                out.len
+            );
             let data = unsafe { std::slice::from_raw_parts(out.data, out.len as usize).to_vec() };
             unsafe { lap_libraw_free_buffer(out.data) };
             data
@@ -449,27 +534,36 @@ fn format_shutter_speed(shutter: f32) -> String {
 }
 
 fn render_processed_preview(file_path: &str, max_edge: u32) -> Result<Vec<u8>, String> {
-    let mut raw = RawHandle::open(file_path)?;
-    let rendered = raw.render_preview(crate::t_cpu::raw_preview_threads() as c_int)?;
-    let image = decode_processed_image(&rendered)?;
+    let mut raw = RawHandle::open(file_path, "processed_preview")?;
+    let rendered = raw.render_preview(0, 0, crate::t_cpu::raw_preview_threads() as c_int)?;
+    let image = {
+        let _zone = crate::t_trace::zone!("bitmap_decode", "file={file_path}");
+        decode_processed_image(&rendered)?
+    };
     let image = if max_edge > 0 {
+        let _zone = crate::t_trace::zone!(
+            "preview_resize",
+            "file={file_path}, source_width={}, source_height={}, max_edge={max_edge}",
+            image.width(),
+            image.height()
+        );
         image.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3)
     } else {
         image
     };
-    encode_as_jpeg(&image)
+    encode_as_jpeg(&image, file_path, "processed")
 }
 
 pub fn get_raw_dimensions(file_path: &str) -> Result<(u32, u32), String> {
-    RawHandle::open(file_path)?.dimensions()
+    RawHandle::open(file_path, "dimensions")?.dimensions()
 }
 
 pub fn get_raw_dimensions_with_flip(file_path: &str) -> Result<(u32, u32, i32), String> {
-    RawHandle::open(file_path)?.dimensions_with_flip()
+    RawHandle::open(file_path, "dimensions")?.dimensions_with_flip()
 }
 
 pub fn get_raw_meta(file_path: &str) -> Result<RawMeta, String> {
-    RawHandle::open(file_path)?.meta()
+    RawHandle::open(file_path, "metadata")?.meta()
 }
 
 /// Read the EXIF Orientation tag from in-memory JPEG bytes.
@@ -487,18 +581,29 @@ fn jpeg_exif_orientation(data: &[u8]) -> i32 {
 }
 
 pub fn get_raw_preview_image(file_path: &str) -> Result<Option<Vec<u8>>, String> {
-    let mut raw = RawHandle::open(file_path)?;
+    let mut raw = RawHandle::open(file_path, "embedded_preview")?;
     let (raw_width, raw_height, _) = raw.dimensions_with_flip()?;
-    let thumbs = raw.extract_thumbnails();
+    let thumbs = {
+        let _zone = crate::t_trace::zone!(
+            "embedded_thumbnail_extraction",
+            "file={file_path}, source=libraw"
+        );
+        raw.extract_thumbnails()
+    };
 
     // Try embedded full-size JPEG first (camera-processed, correct colors)
     for thumb in &thumbs {
         if is_same_size_embedded_jpeg(thumb, raw_width, raw_height) {
             // Use the JPEG's own EXIF orientation — most reliable source
             let orient = jpeg_exif_orientation(&thumb.data);
-            if let Ok(image) = image::load_from_memory(&thumb.data) {
+            let image = {
+                let _zone =
+                    crate::t_trace::zone!("bitmap_decode", "file={file_path}, source=embedded");
+                image::load_from_memory(&thumb.data)
+            };
+            if let Ok(image) = image {
                 let image = orient_image(image, orient);
-                return encode_as_jpeg(&image).map(Some);
+                return encode_as_jpeg(&image, file_path, "embedded").map(Some);
             }
         }
     }
@@ -516,39 +621,24 @@ pub fn get_raw_thumbnail(file_path: &str, thumbnail_size: u32) -> Result<Option<
     // - Guaranteed correct colors (full WB pipeline)
     // - 4x faster than full decode (half_size=1)
     // Embedded thumbnails have unreliable rotation across camera brands.
-    let raw = RawHandle::open(file_path)?;
-    let mut out = LapLibRawImage {
-        data: std::ptr::null_mut(),
-        len: 0,
-        format: 0,
-        width: 0,
-        height: 0,
-        colors: 0,
-        bits: 0,
-        flip: 0,
-    };
-
-    let ret = unsafe { lap_libraw_render_preview(raw.raw, 1, 1, 1, &mut out) };
-    if ret == 0 && !out.data.is_null() && out.len > 0 {
-        // Copy C buffer into Rust Vec, then free the C allocation immediately.
-        let data = unsafe { std::slice::from_raw_parts(out.data, out.len as usize).to_vec() };
-        unsafe { lap_libraw_free_buffer(out.data) };
-
-        // data is now owned by blob (Vec<u8>); if decode_processed_image fails
-        // below, blob is dropped and the Vec is freed automatically — no leak.
-        let blob = RawImageBlob {
-            format: out.format,
-            width: out.width as u32,
-            height: out.height as u32,
-            colors: out.colors,
-            bits: out.bits,
-            _flip: out.flip,
-            data,
+    let mut raw = RawHandle::open(file_path, "thumbnail_render")?;
+    if let Ok(blob) = raw.render_preview(1, 1, 1) {
+        let image = {
+            let _zone =
+                crate::t_trace::zone!("bitmap_decode", "file={file_path}, source=thumbnail");
+            decode_processed_image(&blob)
         };
-
-        if let Ok(image) = decode_processed_image(&blob) {
-            let thumbnail = image.thumbnail(u32::MAX, thumbnail_size);
-            return encode_as_jpeg(&thumbnail).map(Some);
+        if let Ok(image) = image {
+            let thumbnail = {
+                let _zone = crate::t_trace::zone!(
+                    "preview_resize",
+                    "file={file_path}, source_width={}, source_height={}, max_edge={thumbnail_size}",
+                    image.width(),
+                    image.height()
+                );
+                image.thumbnail(u32::MAX, thumbnail_size)
+            };
+            return encode_as_jpeg(&thumbnail, file_path, "thumbnail").map(Some);
         } else {
             eprintln!(
                 "LibRaw decode_processed_image failed for {}, falling back to embedded thumbnail",
@@ -556,9 +646,6 @@ pub fn get_raw_thumbnail(file_path: &str, thumbnail_size: u32) -> Result<Option<
             );
         }
     } else {
-        if !out.data.is_null() {
-            unsafe { lap_libraw_free_buffer(out.data) };
-        }
         eprintln!(
             "LibRaw dcraw_process failed for {} (likely HE/HE* NEF), falling back to embedded thumbnail",
             file_path
@@ -567,8 +654,14 @@ pub fn get_raw_thumbnail(file_path: &str, thumbnail_size: u32) -> Result<Option<
 
     // Reopen the file for thumbnail extraction — the handle used for
     // render_preview may be in an undefined state after a data error.
-    let mut raw = RawHandle::open(file_path)?;
-    let thumbs = raw.extract_thumbnails();
+    let mut raw = RawHandle::open(file_path, "thumbnail_fallback")?;
+    let thumbs = {
+        let _zone = crate::t_trace::zone!(
+            "embedded_thumbnail_extraction",
+            "file={file_path}, source=libraw_fallback"
+        );
+        raw.extract_thumbnails()
+    };
     let best = thumbs
         .iter()
         .filter(|thumb| thumb.format == LIBRAW_THUMBNAIL_JPEG && !thumb.data.is_empty())
@@ -579,10 +672,25 @@ pub fn get_raw_thumbnail(file_path: &str, thumbnail_size: u32) -> Result<Option<
 
     if let Some(thumb) = best {
         let orient = jpeg_exif_orientation(&thumb.data);
-        if let Ok(image) = image::load_from_memory(&thumb.data) {
+        let image = {
+            let _zone = crate::t_trace::zone!(
+                "bitmap_decode",
+                "file={file_path}, source=thumbnail_fallback"
+            );
+            image::load_from_memory(&thumb.data)
+        };
+        if let Ok(image) = image {
             let image = orient_image(image, orient);
-            let thumbnail = image.thumbnail(u32::MAX, thumbnail_size);
-            return encode_as_jpeg(&thumbnail).map(Some);
+            let thumbnail = {
+                let _zone = crate::t_trace::zone!(
+                    "preview_resize",
+                    "file={file_path}, source_width={}, source_height={}, max_edge={thumbnail_size}",
+                    image.width(),
+                    image.height()
+                );
+                image.thumbnail(u32::MAX, thumbnail_size)
+            };
+            return encode_as_jpeg(&thumbnail, file_path, "thumbnail_fallback").map(Some);
         }
     }
 

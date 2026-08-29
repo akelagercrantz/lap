@@ -24,8 +24,10 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
+#[cfg(feature = "perfetto")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -464,7 +466,12 @@ pub fn is_jpeg_path(file_path: &str) -> bool {
     Path::new(file_path)
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe" | "jfif"))
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "jpe" | "jfif"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -814,12 +821,30 @@ fn get_jpeg_orientation_from_bytes(data: &[u8]) -> i32 {
 
 fn raw_preview_fallback(file_path: &str) -> Result<Option<Vec<u8>>, String> {
     // Fallback: EXIF-based embedded JPEG extraction
-    if let Ok(Some(preview)) = select_embedded_jpeg_for_preview(file_path) {
-        let image = image::load_from_memory(&preview)
-            .map_err(|e| format!("Failed to decode embedded RAW preview: {}", e))?;
+    let preview = {
+        let _zone = crate::t_trace::zone!(
+            "embedded_thumbnail_extraction",
+            "file={file_path}, source=exif"
+        );
+        select_embedded_jpeg_for_preview(file_path)
+    };
+    if let Ok(Some(preview)) = preview {
+        let image = {
+            let _zone = crate::t_trace::zone!("bitmap_decode", "file={file_path}, source=fallback");
+            image::load_from_memory(&preview)
+                .map_err(|e| format!("Failed to decode embedded RAW preview: {}", e))?
+        };
         let image = apply_orientation(image, get_jpeg_orientation_from_bytes(&preview));
-        let buf = crate::t_jpeg::encode_rgb8(&image.to_rgb8(), 85)
-            .map_err(|e| format!("Failed to encode embedded RAW preview: {}", e))?;
+        let buf = {
+            let _zone = crate::t_trace::zone!(
+                "jpeg_encode",
+                "file={file_path}, width={}, height={}, source=fallback",
+                image.width(),
+                image.height()
+            );
+            crate::t_jpeg::encode_rgb8(&image.to_rgb8(), 85)
+                .map_err(|e| format!("Failed to encode embedded RAW preview: {}", e))?
+        };
         return Ok(Some(buf));
     }
 
@@ -1348,11 +1373,7 @@ async fn get_generated_preview_bytes(file_path: &str) -> Result<Option<Vec<u8>>,
     }
 
     if is_heic_path(file_path) {
-        return crate::t_heif::get_heif_preview(
-            file_path,
-            get_image_orientation(file_path),
-            4096,
-        );
+        return crate::t_heif::get_heif_preview(file_path, get_image_orientation(file_path), 4096);
     }
 
     if is_ffmpeg_backed_image_path(file_path) {
@@ -1729,6 +1750,17 @@ static FILE_IMAGE_RESULT_CACHE: Lazy<Mutex<FileImageResultCache>> =
 
 const MAX_RAW_PREVIEW_REQUESTS: usize = 4;
 
+#[cfg(feature = "perfetto")]
+static NEXT_RAW_PREVIEW_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline(always)]
+fn next_raw_preview_request_id() -> u64 {
+    #[cfg(feature = "perfetto")]
+    return NEXT_RAW_PREVIEW_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(feature = "perfetto"))]
+    return 0;
+}
+
 #[derive(Clone)]
 enum RawPreviewOutcome {
     Resolved(Result<Option<Vec<u8>>, String>),
@@ -1748,10 +1780,24 @@ impl RawPreviewError {
     }
 }
 
+struct RawPreviewWaiter {
+    result_tx: tokio::sync::oneshot::Sender<RawPreviewOutcome>,
+}
+
+impl RawPreviewWaiter {
+    fn finish(self, outcome: &RawPreviewOutcome) {
+        let _ = self.result_tx.send(outcome.clone());
+    }
+}
+
 struct RawPreviewRequest {
+    request_id: u64,
     file_path: String,
     cache_signature: Option<(u64, u128)>,
-    result_txs: Vec<tokio::sync::oneshot::Sender<RawPreviewOutcome>>,
+    waiters: Vec<RawPreviewWaiter>,
+    queued_at: Instant,
+    pending_at_enqueue: usize,
+    disposition: &'static str,
 }
 
 impl RawPreviewRequest {
@@ -1763,9 +1809,14 @@ impl RawPreviewRequest {
     }
 
     fn finish(self, outcome: RawPreviewOutcome) {
-        for result_tx in self.result_txs {
-            let _ = result_tx.send(outcome.clone());
+        for waiter in self.waiters {
+            waiter.finish(&outcome);
         }
+    }
+
+    fn start_queue(&mut self, pending: usize, disposition: &'static str) {
+        self.pending_at_enqueue = pending;
+        self.disposition = disposition;
     }
 }
 
@@ -1785,7 +1836,9 @@ impl RawPreviewQueueState {
             .as_mut()
             .filter(|active| active.can_join(&request.file_path, request.cache_signature))
         {
-            active.result_txs.append(&mut request.result_txs);
+            // This caller has no scheduler wait and joins the decode already
+            // represented by the active worker-thread zone.
+            active.waiters.append(&mut request.waiters);
             return None;
         }
 
@@ -1798,15 +1851,24 @@ impl RawPreviewQueueState {
             if request.cache_signature.is_some() {
                 pending.cache_signature = request.cache_signature;
             }
-            pending.result_txs.append(&mut request.result_txs);
+            pending.disposition = "joined_pending";
+            pending.waiters.append(&mut request.waiters);
             self.pending.push(pending);
             return None;
         }
 
         let pending_capacity = MAX_RAW_PREVIEW_REQUESTS - usize::from(self.active.is_some());
-        let evicted =
-            (self.pending.len() >= pending_capacity).then(|| self.pending.remove(0));
+        let evicted = (self.pending.len() >= pending_capacity).then(|| self.pending.remove(0));
+        // `pending` is the queue depth this request lands at, itself included.
+        request.start_queue(self.pending.len() + 1, "queued");
         self.pending.push(request);
+        let queued = self.pending.last().expect("queued RAW preview disappeared");
+        crate::t_trace::raw_preview_queue_begin(
+            queued.request_id,
+            &queued.file_path,
+            self.pending.len(),
+        );
+        crate::t_trace::raw_preview_queue_depth(self.pending.len());
         evicted
     }
 
@@ -1826,11 +1888,32 @@ impl RawPreviewQueueState {
             .is_some_and(|active| active.file_path == file_path)
     }
 
-    fn start_next(&mut self) -> Option<(String, Option<(u64, u128)>)> {
+    fn start_next(
+        &mut self,
+    ) -> Option<(
+        u64,
+        String,
+        Option<(u64, u128)>,
+        bool,
+        u64,
+        usize,
+        &'static str,
+    )> {
         debug_assert!(self.active.is_none());
         let request = self.pending.pop()?;
-        let work = (request.file_path.clone(), request.cache_signature);
+        let shared = request.waiters.len() > 1;
+        let work = (
+            request.request_id,
+            request.file_path.clone(),
+            request.cache_signature,
+            shared,
+            request.queued_at.elapsed().as_micros() as u64,
+            request.pending_at_enqueue,
+            request.disposition,
+        );
+        crate::t_trace::raw_preview_queue_handoff(request.request_id);
         self.active = Some(request);
+        crate::t_trace::raw_preview_queue_depth(self.pending.len());
         Some(work)
     }
 }
@@ -1852,6 +1935,7 @@ impl RawPreviewQueue {
 
         if let Some(evicted) = evicted {
             // Do not retry an evicted request through another expensive path.
+            crate::t_trace::raw_preview_queue_cancel(evicted.request_id);
             evicted.finish(RawPreviewOutcome::Superseded);
         }
         self.request_available.notify_one();
@@ -1866,7 +1950,15 @@ impl RawPreviewQueue {
 
     fn run(self: Arc<Self>) {
         loop {
-            let (file_path, cache_signature) = {
+            let (
+                request_id,
+                file_path,
+                cache_signature,
+                shared,
+                queued_us,
+                queue_depth,
+                disposition,
+            ) = {
                 let mut state = self
                     .state
                     .lock()
@@ -1881,6 +1973,14 @@ impl RawPreviewQueue {
             };
 
             // Keep the worker alive if Rust-side decoding panics.
+            let zone = crate::t_trace::raw_preview_decode_begin(
+                request_id,
+                &file_path,
+                shared,
+                queued_us,
+                queue_depth,
+                disposition,
+            );
             let result = panic::catch_unwind(AssertUnwindSafe(|| {
                 decode_and_cache_raw_preview(&file_path, cache_signature)
             }))
@@ -1888,6 +1988,14 @@ impl RawPreviewQueue {
                 eprintln!("Panic caught while decoding RAW preview: {}", file_path);
                 Err(format!("RAW preview decoder panicked: {}", file_path))
             });
+            let outcome = match &result {
+                Ok(Some(_)) => "resolved",
+                Ok(None) => "empty",
+                Err(_) => "failed",
+            };
+            crate::t_trace::raw_preview_outcome(request_id, outcome);
+            crate::t_trace::raw_preview_processing_end(request_id, outcome);
+            drop(zone);
 
             let completed = {
                 let mut state = self
@@ -1918,7 +2026,16 @@ fn decode_and_cache_raw_preview(
 
     let decoded = match t_libraw::get_raw_preview_image(file_path) {
         Ok(Some(decoded)) => Some(decoded),
-        _ => raw_preview_fallback(file_path)?,
+        Ok(None) => {
+            let _zone =
+                crate::t_trace::zone!("raw_preview_fallback", "file={file_path}, reason=empty");
+            raw_preview_fallback(file_path)?
+        }
+        Err(_) => {
+            let _zone =
+                crate::t_trace::zone!("raw_preview_fallback", "file={file_path}, reason=failed");
+            raw_preview_fallback(file_path)?
+        }
     };
 
     if let (Some(signature), Some(decoded)) = (cache_signature, decoded.as_ref()) {
@@ -1962,9 +2079,13 @@ async fn resolve_raw_preview(
 ) -> Result<Option<Vec<u8>>, RawPreviewError> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     RAW_PREVIEW_QUEUE.submit(RawPreviewRequest {
+        request_id: next_raw_preview_request_id(),
         file_path: file_path.to_string(),
         cache_signature,
-        result_txs: vec![result_tx],
+        waiters: vec![RawPreviewWaiter { result_tx }],
+        queued_at: Instant::now(),
+        pending_at_enqueue: 0,
+        disposition: "submitted",
     });
 
     match result_rx.await {
@@ -2073,9 +2194,13 @@ mod raw_preview_queue_tests {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         (
             RawPreviewRequest {
+                request_id: next_raw_preview_request_id(),
                 file_path: file_path.to_string(),
                 cache_signature: None,
-                result_txs: vec![result_tx],
+                waiters: vec![RawPreviewWaiter { result_tx }],
+                queued_at: Instant::now(),
+                pending_at_enqueue: 0,
+                disposition: "test",
             },
             result_rx,
         )
@@ -2091,7 +2216,7 @@ mod raw_preview_queue_tests {
 
         state.active.take();
         let mut order = Vec::new();
-        while let Some((file_path, _)) = state.start_next() {
+        while let Some((_, file_path, ..)) = state.start_next() {
             order.push(file_path);
             state.active.take();
         }
@@ -2117,7 +2242,7 @@ mod raw_preview_queue_tests {
                 .collect::<Vec<_>>(),
             ["2", "4", "3"]
         );
-        assert_eq!(state.pending.last().unwrap().result_txs.len(), 2);
+        assert_eq!(state.pending.last().unwrap().waiters.len(), 2);
     }
 
     #[test]
@@ -2138,7 +2263,7 @@ mod raw_preview_queue_tests {
                 .collect::<Vec<_>>(),
             ["2", "4", "3"]
         );
-        assert_eq!(state.pending.last().unwrap().result_txs.len(), 1);
+        assert_eq!(state.pending.last().unwrap().waiters.len(), 1);
     }
 
     #[test]
@@ -2156,7 +2281,7 @@ mod raw_preview_queue_tests {
 
         assert_eq!(state.pending.len(), 1);
         assert_eq!(state.pending[0].cache_signature, Some((20, 200)));
-        assert_eq!(state.pending[0].result_txs.len(), 2);
+        assert_eq!(state.pending[0].waiters.len(), 2);
     }
 
     #[test]
@@ -2167,7 +2292,7 @@ mod raw_preview_queue_tests {
         assert!(state.enqueue(request("1").0).is_none());
 
         assert!(state.pending.is_empty());
-        assert_eq!(state.active.as_ref().unwrap().result_txs.len(), 2);
+        assert_eq!(state.active.as_ref().unwrap().waiters.len(), 2);
     }
 
     #[test]

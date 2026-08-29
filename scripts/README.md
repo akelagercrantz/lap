@@ -53,3 +53,31 @@ Downloads FFmpeg and FFprobe sidecar binaries for the current platform into `src
 | Linux x86_64 | `ffmpeg-x86_64-unknown-linux-gnu`, `ffprobe-x86_64-unknown-linux-gnu` |
 | Linux aarch64 | `ffmpeg-aarch64-unknown-linux-gnu`, `ffprobe-aarch64-unknown-linux-gnu` |
 | Windows x86_64 | `ffmpeg-x86_64-pc-windows-msvc.exe`, `ffprobe-x86_64-pc-windows-msvc.exe` |
+
+## 3. reset_album_thumbnails
+
+Resets generated thumbnails for one already-scanned album, which is useful for
+repeatable thumbnail/preview performance traces. Stop Lap before executing it.
+The script removes only the album's `athumbs` rows and thumbnail cache folder;
+album, folder, file, scan, and embedding records remain intact.
+
+List albums in the active debug library:
+
+```powershell
+py .\scripts\reset_album_thumbnails.py
+```
+
+Preview and then execute a reset:
+
+```powershell
+py .\scripts\reset_album_thumbnails.py --album-id 4
+py .\scripts\reset_album_thumbnails.py --album-id 4 --execute
+```
+
+From WSL, pass the Windows app directory explicitly:
+
+```bash
+python3 scripts/reset_album_thumbnails.py \
+  --app-dir /mnt/c/Users/ake/AppData/Local/com.julyx10.lap.debug \
+  --album-id 4 --execute
+```

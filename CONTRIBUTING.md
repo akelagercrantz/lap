@@ -106,6 +106,72 @@ This is critical for Lap:
 - Be mindful of memory usage
 - File scanning / thumbnail / DB changes require extra care
 
+### Profiling with Perfetto
+
+The standard development command starts both Vite and Rust through Tauri's
+configured `beforeDevCommand`:
+
+```bash
+cargo tauri dev
+```
+
+Add the Perfetto feature plus the profiling Cargo profile when profiling both
+parts together:
+
+```bash
+cargo tauri dev --features perfetto -- --profile profiling
+```
+
+To manage Vite separately and run only Rust/Tauri, use:
+
+```bash
+# Terminal 1
+pnpm --dir src-vite dev
+
+# Terminal 2: Rust/Tauri only
+cd src-tauri
+cargo run --profile profiling --no-default-features --features perfetto --color always --
+```
+
+To only build the profiled Rust target, run this from `src-tauri`:
+
+```bash
+cargo build --profile profiling --features perfetto
+```
+
+The app records an in-process trace and writes `lap-<process-id>.pftrace` in its
+working directory when it exits cleanly. Set `LAP_PERFETTO_TRACE` to choose a
+different output path, then open the file in [Perfetto UI](https://ui.perfetto.dev/).
+On Windows, the Visual Studio C++ build tools are sufficient; Clang is not
+required. A local `perfetto-sdk-sys` patch guards Clang-only warning flags when
+Cargo selects MSVC.
+Cargo profiles cannot activate features themselves, so profiling commands must
+specify both `--profile profiling` and `--features perfetto`. Tauri dev disables
+its default `custom-protocol` feature, so the app loads the Vite server at
+`http://localhost:3580`. The `perfetto` feature also enables the WebView
+developer tools. Instrumentation is compiled as no-ops in ordinary dev and
+release builds.
+
+RAW preview requests are represented by a `Queued` slice on a process-scoped
+custom track. The worker ends that slice on dequeue and immediately follows it
+with a `Processing` slice on the same request track. Processing is also emitted
+as a `raw_preview` slice on the worker thread, and a flow connects the queued
+request to that thread slice. The `RAW preview queue depth` counter shows
+scheduler pressure over time. `Lap CPU (% of one logical core)` samples the
+process's total CPU consumption every 200 ms; 100% represents one fully busy
+logical core, so multi-threaded work can exceed 100%. It measures aggregate
+process demand rather than identifying which cores Windows scheduled it on.
+Other zones remain thread-scoped slices and must not cross an `.await` or move
+between threads.
+
+The local LibRaw checkout also has temporary, feature-gated worker markers for
+its coarse OpenMP work: compressed RAF blocks, CR3 planes and row-conversion
+workers, Panasonic stripes, AHD/X-Trans tiles, and wavelet-denoise workers.
+These appear in the `libraw_omp` category on the native OpenMP thread that did
+the work, with `omp_thread`, `team_size`, and (where meaningful) `work_item`
+annotations. `LAP_PERFETTO` is only defined while building the `perfetto`
+feature, so the bridge and its native calls compile away in ordinary builds.
+
 ---
 
 ## What Not to Do

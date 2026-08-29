@@ -227,6 +227,7 @@ fn build_libraw() {
     const SHIM_LINK_NAME: &str = "lap_libraw_shim";
 
     println!("cargo:rerun-if-changed=src/libraw_shim.cpp");
+    println!("cargo:rerun-if-changed=src/libraw_perfetto.h");
     println!("cargo:rerun-if-changed=src/jpeg_shim.cpp");
     println!("cargo:rerun-if-changed=third_party/LibRaw");
     println!("cargo:rerun-if-changed=third_party/libjpeg-turbo");
@@ -257,8 +258,13 @@ fn build_libraw() {
         .cpp(true)
         .cargo_metadata(false)
         .include(&libraw_source)
+        .include(manifest_dir.join("src"))
         .warnings(false)
         .define("LIBRAW_BUILDLIB", None);
+
+    if env::var_os("CARGO_FEATURE_PERFETTO").is_some() {
+        build.define("LAP_PERFETTO", None);
+    }
 
     if is_windows {
         build

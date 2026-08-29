@@ -6,8 +6,8 @@
  */
 use crate::t_ai;
 use crate::t_ai_png;
-use crate::t_config;
 use crate::t_common;
+use crate::t_config;
 use crate::t_image;
 use crate::t_lens;
 use crate::t_libraw;
@@ -43,7 +43,13 @@ fn subtree_like_pattern(path: &str) -> String {
     } else {
         format!("{}{}", prefix, separator)
     };
-    format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+    format!(
+        "{}%",
+        prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
 }
 
 struct ThumbGenerationLocks {
@@ -108,12 +114,12 @@ pub struct Album {
     pub description: Option<String>,   // album description
     pub indexed: Option<u64>,          // indexed files count
     pub total: Option<u64>,            // total files count
-    pub skipped_count: Option<u64>, // unsupported files from the last complete scan
-    pub skipped_size: Option<u64>,  // total size of unsupported files
-    pub failed_count: Option<u64>,  // unreadable files from the last complete scan
-    pub failed_size: Option<u64>,   // total size of unreadable files
-    pub merged_count: Option<u64>,  // companions merged into logical items
-    pub merged_size: Option<u64>,   // total size of merged companions
+    pub skipped_count: Option<u64>,    // unsupported files from the last complete scan
+    pub skipped_size: Option<u64>,     // total size of unsupported files
+    pub failed_count: Option<u64>,     // unreadable files from the last complete scan
+    pub failed_size: Option<u64>,      // total size of unreadable files
+    pub merged_count: Option<u64>,     // companions merged into logical items
+    pub merged_size: Option<u64>,      // total size of merged companions
     pub last_scan_time: Option<i64>,   // last scan time
 }
 
@@ -255,9 +261,13 @@ impl Album {
         let count = items.len();
         let ids: HashSet<i64> = items.iter().map(|item| item.id).collect();
         let orders: HashSet<i64> = items.iter().map(|item| item.display_order).collect();
-        if count == 0 || ids.len() != count || orders.len() != count || items.iter().any(|item| {
-            item.id <= 0 || item.display_order < 0 || item.display_order >= count as i64
-        }) {
+        if count == 0
+            || ids.len() != count
+            || orders.len() != count
+            || items.iter().any(|item| {
+                item.id <= 0 || item.display_order < 0 || item.display_order >= count as i64
+            })
+        {
             return Err("Invalid album display order".to_string());
         }
 
@@ -644,7 +654,11 @@ impl AFolder {
             .iter()
             .enumerate()
             .map(|(index, (old_path, new_path))| {
-                (old_path, new_path, format!("{}.__lap_move_{}_{}", old_path, album_id, index))
+                (
+                    old_path,
+                    new_path,
+                    format!("{}.__lap_move_{}_{}", old_path, album_id, index),
+                )
             })
             .collect::<Vec<_>>();
         // Apply outer destination paths first so a folder moved into another
@@ -1231,15 +1245,12 @@ fn missing_folder_roots(mut missing_paths: Vec<String>) -> Vec<String> {
     missing_paths.sort_by_key(|path| path.len());
     let mut roots = Vec::new();
     for path in missing_paths {
-        if roots
-            .iter()
-            .any(|root: &String| {
-                Path::new(&path)
-                    .strip_prefix(root)
-                    .ok()
-                    .is_some_and(|relative| !relative.as_os_str().is_empty())
-            })
-        {
+        if roots.iter().any(|root: &String| {
+            Path::new(&path)
+                .strip_prefix(root)
+                .ok()
+                .is_some_and(|relative| !relative.as_os_str().is_empty())
+        }) {
             continue;
         }
         roots.push(path);
@@ -1559,7 +1570,10 @@ impl ACollection {
         Ok(changed)
     }
 
-    pub fn add_files(collection_id: i64, file_ids: Vec<i64>) -> Result<(Vec<i64>, Vec<i64>), String> {
+    pub fn add_files(
+        collection_id: i64,
+        file_ids: Vec<i64>,
+    ) -> Result<(Vec<i64>, Vec<i64>), String> {
         let unique_file_ids: Vec<i64> = file_ids
             .into_iter()
             .filter(|id| *id > 0)
@@ -1924,6 +1938,10 @@ impl AFile {
     }
 
     fn new(folder_id: i64, file_path: &str, file_type: i64) -> Result<Self, String> {
+        // Root span for the album scan request: from when this file's scan
+        // starts until its record is fully built. Covers every file type;
+        // RAW files additionally get scan_raw_dimensions/scan_raw_metadata.
+        let _zone = crate::t_trace::zone!("scan_request", "file={file_path}");
         let file_info = t_utils::FileInfo::new(file_path)?;
 
         // get dimensions and duration based on file type
@@ -2017,7 +2035,10 @@ impl AFile {
                 content_identifier = video_metadata.content_identifier;
             }
             3 => {
-                let (w, h) = t_image::get_raw_dimensions(file_path)?;
+                let (w, h) = {
+                    let _zone = crate::t_trace::zone!("scan_raw_dimensions", "file={file_path}");
+                    t_image::get_raw_dimensions(file_path)?
+                };
                 width = w;
                 height = h;
             }
@@ -2149,7 +2170,11 @@ impl AFile {
             // that the permissive EXIF reader scans, so it is robust against
             // RAW files whose EXIF data is stored outside the preview image.
             if file_type == 3 {
-                if let Ok(meta) = t_libraw::get_raw_meta(file_path) {
+                let meta = {
+                    let _zone = crate::t_trace::zone!("scan_raw_metadata", "file={file_path}");
+                    t_libraw::get_raw_meta(file_path)
+                };
+                if let Ok(meta) = meta {
                     if e_make.is_none() {
                         e_make = meta.make;
                     }
@@ -3451,9 +3476,7 @@ impl AFile {
         file_path: &str,
         last_scan_time: i64,
     ) -> Result<(), String> {
-        let file_id = file
-            .id
-            .ok_or_else(|| "File is missing an id".to_string())?;
+        let file_id = file.id.ok_or_else(|| "File is missing an id".to_string())?;
         if let Some(offset) = crate::t_motion_photo::detect_motion_photo(Path::new(file_path)) {
             file.media_subtype = Some("motion_photo".to_string());
             file.motion_photo_offset = Some(offset as i64);
@@ -4013,16 +4036,35 @@ impl AFile {
     }
 
     pub fn pair_raw_jpeg_in_folder(folder_id: i64) -> Result<usize, String> {
-        fn stem(name: &str) -> Option<String> { Path::new(name).file_stem()?.to_str().map(|value| value.to_ascii_lowercase()) }
-        fn ext(name: &str) -> String { Path::new(name).extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase() }
+        fn stem(name: &str) -> Option<String> {
+            Path::new(name)
+                .file_stem()?
+                .to_str()
+                .map(|value| value.to_ascii_lowercase())
+        }
+        fn ext(name: &str) -> String {
+            Path::new(name)
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        }
         let files = Self::get_files_by_folder_id(folder_id)?;
         let mut companions = HashMap::<String, Vec<i64>>::new();
         let mut raws = HashMap::<String, usize>::new();
         for file in &files {
-            if matches!(ext(&file.name).as_str(), "jpg" | "jpeg" | "heic" | "heif" | "hif") {
-                if let (Some(id), Some(file_stem)) = (file.id, stem(&file.name)) { companions.entry(file_stem).or_default().push(id); }
+            if matches!(
+                ext(&file.name).as_str(),
+                "jpg" | "jpeg" | "heic" | "heif" | "hif"
+            ) {
+                if let (Some(id), Some(file_stem)) = (file.id, stem(&file.name)) {
+                    companions.entry(file_stem).or_default().push(id);
+                }
             }
-            if t_common::RAW_IMGS.iter().any(|raw| raw.eq_ignore_ascii_case(&ext(&file.name))) {
+            if t_common::RAW_IMGS
+                .iter()
+                .any(|raw| raw.eq_ignore_ascii_case(&ext(&file.name)))
+            {
                 if let Some(file_stem) = stem(&file.name) {
                     *raws.entry(file_stem).or_default() += 1;
                 }
@@ -4030,41 +4072,63 @@ impl AFile {
         }
         let mut updates = Vec::new();
         for file in &files {
-            if !t_common::RAW_IMGS.iter().any(|raw| raw.eq_ignore_ascii_case(&ext(&file.name))) { continue; }
-            let (Some(id), Some(file_stem)) = (file.id, stem(&file.name)) else { continue; };
+            if !t_common::RAW_IMGS
+                .iter()
+                .any(|raw| raw.eq_ignore_ascii_case(&ext(&file.name)))
+            {
+                continue;
+            }
+            let (Some(id), Some(file_stem)) = (file.id, stem(&file.name)) else {
+                continue;
+            };
             let candidates = companions.get(&file_stem).cloned().unwrap_or_default();
             let desired = (raws.get(&file_stem) == Some(&1) && candidates.len() == 1)
                 .then(|| candidates.first().copied())
                 .flatten();
-            let current = (file.media_subtype.as_deref() == Some("raw_jpeg_pair")).then_some(file.live_photo_video_id).flatten();
-            if desired != current { updates.push((id, desired)); }
+            let current = (file.media_subtype.as_deref() == Some("raw_jpeg_pair"))
+                .then_some(file.live_photo_video_id)
+                .flatten();
+            if desired != current {
+                updates.push((id, desired));
+            }
         }
-        if updates.is_empty() { return Ok(0); }
-        let mut conn = open_conn()?; let tx = conn.transaction().map_err(|error| error.to_string())?;
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
         for (id, companion) in &updates {
-            if let Some(companion) = companion { tx.execute("UPDATE afiles SET media_subtype = 'raw_jpeg_pair', live_photo_video_id = ?1 WHERE id = ?2", params![companion, id]).map_err(|error| error.to_string())?; }
-            else { tx.execute("UPDATE afiles SET media_subtype = NULL, live_photo_video_id = NULL WHERE id = ?1 AND media_subtype = 'raw_jpeg_pair'", params![id]).map_err(|error| error.to_string())?; }
+            if let Some(companion) = companion {
+                tx.execute("UPDATE afiles SET media_subtype = 'raw_jpeg_pair', live_photo_video_id = ?1 WHERE id = ?2", params![companion, id]).map_err(|error| error.to_string())?;
+            } else {
+                tx.execute("UPDATE afiles SET media_subtype = NULL, live_photo_video_id = NULL WHERE id = ?1 AND media_subtype = 'raw_jpeg_pair'", params![id]).map_err(|error| error.to_string())?;
+            }
         }
-        tx.commit().map_err(|error| error.to_string())?; Ok(updates.len())
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(updates.len())
     }
 
     pub fn clear_raw_jpeg_pairs_in_folder(folder_id: i64) -> Result<usize, String> {
-        open_conn()?.execute(
-            "UPDATE afiles
+        open_conn()?
+            .execute(
+                "UPDATE afiles
              SET media_subtype = NULL, live_photo_video_id = NULL
              WHERE folder_id = ?1 AND media_subtype = 'raw_jpeg_pair'",
-            params![folder_id],
-        ).map_err(|error| error.to_string())
+                params![folder_id],
+            )
+            .map_err(|error| error.to_string())
     }
 
     pub fn clear_raw_jpeg_pairs_in_album(album_id: i64) -> Result<usize, String> {
-        open_conn()?.execute(
-            "UPDATE afiles
+        open_conn()?
+            .execute(
+                "UPDATE afiles
              SET media_subtype = NULL, live_photo_video_id = NULL
              WHERE media_subtype = 'raw_jpeg_pair'
                AND folder_id IN (SELECT id FROM afolders WHERE album_id = ?1)",
-            params![album_id],
-        ).map_err(|error| error.to_string())
+                params![album_id],
+            )
+            .map_err(|error| error.to_string())
     }
 
     /// delete unseen files in an album (database only)
@@ -4163,7 +4227,9 @@ impl AFile {
         let mut sql_params: Vec<Box<dyn ToSql>> = Vec::new();
 
         if !params.search_file_name.is_empty() {
-            conditions.push("(a.name LIKE ? COLLATE NOCASE OR a.comments LIKE ? COLLATE NOCASE)".to_string());
+            conditions.push(
+                "(a.name LIKE ? COLLATE NOCASE OR a.comments LIKE ? COLLATE NOCASE)".to_string(),
+            );
             let pattern = format!("%{}%", params.search_file_name);
             sql_params.push(Box::new(pattern.clone()));
             sql_params.push(Box::new(pattern));
@@ -4177,7 +4243,9 @@ impl AFile {
             // Match path that starts with search_folder followed by '/' or end of string
             conditions.push("(b.path = ? OR b.path LIKE ? ESCAPE '\\')".to_string());
             sql_params.push(Box::new(params.search_all_subfolders.clone()));
-            sql_params.push(Box::new(subtree_like_pattern(&params.search_all_subfolders)));
+            sql_params.push(Box::new(subtree_like_pattern(
+                &params.search_all_subfolders,
+            )));
         }
 
         if !params.search_folder.is_empty() {
@@ -5186,8 +5254,8 @@ impl AFile {
                 }
             }
             "album" => {
-                let id = Self::smart_rule_i64(value)
-                    .ok_or_else(|| "Album id required".to_string())?;
+                let id =
+                    Self::smart_rule_i64(value).ok_or_else(|| "Album id required".to_string())?;
                 sql_params.push(Box::new(id));
                 if matches!(operator, "is" | "eq") {
                     Ok("b.album_id = ?".to_string())
@@ -6273,11 +6341,7 @@ impl AThumb {
         Ok(path)
     }
 
-    fn delete_thumb_cache_for_key(
-        library_id: &str,
-        album_id: i64,
-        thumb_key: &str,
-    ) {
+    fn delete_thumb_cache_for_key(library_id: &str, album_id: i64, thumb_key: &str) {
         for extension in Self::CACHE_EXTENSIONS {
             if let Ok(path) =
                 Self::get_thumb_cache_path_for_key(library_id, album_id, thumb_key, extension)
@@ -6294,22 +6358,14 @@ impl AThumb {
         new_album_id: i64,
     ) -> Result<(), String> {
         for extension in Self::CACHE_EXTENSIONS {
-            let old_path = Self::get_thumb_cache_path_for_key(
-                library_id,
-                old_album_id,
-                thumb_key,
-                extension,
-            )?;
+            let old_path =
+                Self::get_thumb_cache_path_for_key(library_id, old_album_id, thumb_key, extension)?;
             if !old_path.exists() {
                 continue;
             }
 
-            let new_path = Self::get_thumb_cache_path_for_key(
-                library_id,
-                new_album_id,
-                thumb_key,
-                extension,
-            )?;
+            let new_path =
+                Self::get_thumb_cache_path_for_key(library_id, new_album_id, thumb_key, extension)?;
             if let Some(parent) = new_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -6346,9 +6402,12 @@ impl AThumb {
 
         let library_id = Self::get_current_library_id();
         for thumb_key in thumb_keys {
-            if let Err(error) =
-                Self::relocate_thumb_cache_for_key(&library_id, thumb_key, old_album_id, new_album_id)
-            {
+            if let Err(error) = Self::relocate_thumb_cache_for_key(
+                &library_id,
+                thumb_key,
+                old_album_id,
+                new_album_id,
+            ) {
                 eprintln!("Error while relocating folder thumbnail cache: {}", error);
             }
         }
@@ -6899,8 +6958,11 @@ impl AThumb {
             return;
         }
 
+        // The native Tracy zone is opened inside the blocking closure below,
+        // on the OS thread that performs the regeneration.
         tauri::async_runtime::spawn(async move {
-            let generated = crate::t_cpu::run_background_blocking(move || {
+            let generated = crate::t_cpu::run_thumbnail_blocking(move || {
+                let _zone = crate::t_trace::zone!("thumbnail_regen", "file={file_path}");
                 let duration = if file_type == 2 {
                     AFile::get_file_info(file_id)
                         .ok()
@@ -7458,7 +7520,12 @@ impl Person {
         Ok(persons)
     }
 
-    pub fn get_page(sort: i64, offset: usize, limit: usize, search: &str) -> Result<PersonPage, String> {
+    pub fn get_page(
+        sort: i64,
+        offset: usize,
+        limit: usize,
+        search: &str,
+    ) -> Result<PersonPage, String> {
         let conn = open_conn()?;
         let limit = limit.clamp(1, 100);
         let search = search.trim();
@@ -7495,17 +7562,20 @@ impl Person {
         );
         let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
         let persons_iter = stmt
-            .query_map(params![search, search_pattern, (limit + 1) as i64, offset as i64], |row| {
-                let thumb_data: Option<Vec<u8>> = row.get(3)?;
-                Ok(Self {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    count: row.get(2)?,
-                    thumbnail: thumb_data
-                        .as_ref()
-                        .map(|data| general_purpose::STANDARD.encode(data)),
-                })
-            })
+            .query_map(
+                params![search, search_pattern, (limit + 1) as i64, offset as i64],
+                |row| {
+                    let thumb_data: Option<Vec<u8>> = row.get(3)?;
+                    Ok(Self {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        count: row.get(2)?,
+                        thumbnail: thumb_data
+                            .as_ref()
+                            .map(|data| general_purpose::STANDARD.encode(data)),
+                    })
+                },
+            )
             .map_err(|e| e.to_string())?;
 
         let mut persons = persons_iter

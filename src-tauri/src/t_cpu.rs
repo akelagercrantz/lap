@@ -8,8 +8,9 @@
 //! wait for their own pause guard.
 
 use once_cell::sync::Lazy;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 // Tokio's `Instant`, not std's, so the cooldown honours a paused test clock.
 use tokio::time::Instant;
 
@@ -33,6 +34,11 @@ pub fn raw_preview_threads() -> usize {
 
     *RAW_PREVIEW_THREADS
 }
+
+/// Process-wide thumbnail generation budget. Use the same available-CPU
+/// calculation as the RAW preview OpenMP team, including its UI headroom.
+static THUMBNAIL_GENERATION_PERMITS: Lazy<Arc<Semaphore>> =
+    Lazy::new(|| Arc::new(Semaphore::new(raw_preview_threads())));
 
 #[derive(Clone, Copy)]
 struct PauseState {
@@ -108,6 +114,9 @@ async fn wait_for_background_resume() {
 
 /// Runs a blocking background stage after the preview gate opens. Acquire any
 /// concurrency permit first so permit waiters observe newer pauses.
+///
+/// The job itself is profiled by the caller on the blocking-pool thread. Tracy
+/// zones deliberately do not span the asynchronous pause or thread handoff.
 pub async fn run_background_blocking<F, R>(job: F) -> Result<R, tokio::task::JoinError>
 where
     F: FnOnce() -> R + Send + 'static,
@@ -115,6 +124,28 @@ where
 {
     wait_for_background_resume().await;
     tokio::task::spawn_blocking(job).await
+}
+
+/// Runs one thumbnail generation job while enforcing the process-wide CPU
+/// budget. Acquire the permit before checking the preview pause so queued jobs
+/// cannot all start together when the pause ends.
+pub async fn run_thumbnail_blocking<F, R>(job: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = THUMBNAIL_GENERATION_PERMITS
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the static thumbnail semaphore is never closed");
+    run_background_blocking(move || {
+        // The permit belongs to the blocking task so cancellation of its async
+        // caller cannot release capacity while thumbnail generation continues.
+        let _permit = permit;
+        job()
+    })
+    .await
 }
 
 #[cfg(test)]

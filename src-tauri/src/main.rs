@@ -38,6 +38,7 @@ mod t_protocol;
 mod t_similar;
 mod t_sqlite;
 mod t_storage;
+mod t_trace;
 mod t_utils;
 mod t_video;
 
@@ -47,6 +48,10 @@ async fn main() {
     std::panic::set_hook(Box::new(|panic_info| {
         eprintln!("Unhandled panic: {}", panic_info);
     }));
+
+    // Keep the capture alive for the process lifetime. Without the `perfetto`
+    // feature this and every trace event below compile to no-ops.
+    let mut perfetto_session = t_trace::init();
 
     let builder = tauri::Builder::default();
     let builder = t_protocol::register_protocols(builder);
@@ -427,6 +432,12 @@ async fn main() {
                         let _ = app_handle.track_event("app_exited", None);
                     }
                     app_handle.flush_events_blocking();
+                    // Drain the in-process trace before Tauri tears down the
+                    // runtime. The session's Drop remains a fallback for
+                    // startup errors and non-Tauri exit paths.
+                    if let Some(session) = perfetto_session.as_mut() {
+                        session.finish();
+                    }
                 }
 
                 // macOS: clicking the Dock icon of a running app reopens it.

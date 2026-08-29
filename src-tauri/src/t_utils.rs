@@ -75,7 +75,9 @@ fn move_to_trash(path: &str) -> Result<(), String> {
     if let Err(_error) = context.delete(path) {
         let mut fallback = trash::TrashContext::default();
         fallback.set_delete_method(DeleteMethod::Finder);
-        fallback.delete(path).map_err(|fallback_error| fallback_error.to_string())
+        fallback
+            .delete(path)
+            .map_err(|fallback_error| fallback_error.to_string())
     } else {
         Ok(())
     }
@@ -430,7 +432,10 @@ impl FileNode {
     /// shallow directory read is only needed when a folder has changed since
     /// it was indexed (or has not yet been indexed).
     fn hydrate_subfolder_states(nodes: &mut [Self]) {
-        let paths = nodes.iter().map(|node| node.path.clone()).collect::<Vec<_>>();
+        let paths = nodes
+            .iter()
+            .map(|node| node.path.clone())
+            .collect::<Vec<_>>();
         let cached = FolderSubfolderState::get_many(&paths).unwrap_or_else(|error| {
             eprintln!("Failed to read folder subfolder-state cache: {}", error);
             HashMap::new()
@@ -1716,11 +1721,7 @@ pub(crate) struct AlbumRemovalGuard {
 
 impl AlbumRemovalGuard {
     pub(crate) fn acquire(album_id: i64) -> Self {
-        *REMOVING_ALBUMS
-            .lock()
-            .unwrap()
-            .entry(album_id)
-            .or_default() += 1;
+        *REMOVING_ALBUMS.lock().unwrap().entry(album_id).or_default() += 1;
         Self { album_id }
     }
 }
@@ -1925,13 +1926,16 @@ fn sync_dirty_folders_by_mtime(
                 .ok()
                 .and_then(|info| info.modified)
         });
-        let _ = FolderSubfolderState::update_after_scan(folder.album_id, &[FolderSubfolderState {
-            path: folder.path,
-            created_at: None,
-            modified_at,
-            inode: None,
-            has_subfolders: child_scan.has_subfolders,
-        }]);
+        let _ = FolderSubfolderState::update_after_scan(
+            folder.album_id,
+            &[FolderSubfolderState {
+                path: folder.path,
+                created_at: None,
+                modified_at,
+                inode: None,
+                has_subfolders: child_scan.has_subfolders,
+            }],
+        );
     }
 
     Ok((
@@ -2234,12 +2238,11 @@ fn sync_folder_direct_files(
         }
     }
 
-    let pairing_result =
-        AFile::pair_live_photos_in_folder(
-            folder_id,
-            &live_photo_affected_names,
-            full_live_photo_reindex,
-        );
+    let pairing_result = AFile::pair_live_photos_in_folder(
+        folder_id,
+        &live_photo_affected_names,
+        full_live_photo_reindex,
+    );
     if full_live_photo_reindex {
         pairing_result.map_err(|error| {
             format!(
@@ -2275,7 +2278,10 @@ fn sync_folder_direct_files(
 }
 
 fn pair_live_photos_after_album_index(album_id: i64) -> Result<(), String> {
-    for folder in AFolder::get_all()?.into_iter().filter(|folder| folder.album_id == album_id) {
+    for folder in AFolder::get_all()?
+        .into_iter()
+        .filter(|folder| folder.album_id == album_id)
+    {
         let folder_id = folder
             .id
             .ok_or_else(|| format!("Folder has no id: {}", folder.path))?;
@@ -2302,11 +2308,7 @@ fn pair_live_photos_after_album_index(album_id: i64) -> Result<(), String> {
             FolderScanState::LIVE_PHOTO_PAIRING,
             FolderScanState::LIVE_PHOTO_PAIRING_VERSION,
         )?;
-        AFile::pair_live_photos_in_folder(
-            folder_id,
-            &affected_names,
-            refresh_missing_identifiers,
-        )?;
+        AFile::pair_live_photos_in_folder(folder_id, &affected_names, refresh_missing_identifiers)?;
         FolderScanState::mark_completed(
             folder_id,
             FolderScanState::LIVE_PHOTO_PAIRING,
@@ -2429,13 +2431,16 @@ pub fn sync_single_folder(
             AFile::clear_raw_jpeg_pairs_in_folder(resolved_folder_id)? > 0
         };
         let folder_layout_changed = new_folder_count > 0 || child_scan.deleted_folder_count > 0;
-        let _ = FolderSubfolderState::update_after_scan(album_id, &[FolderSubfolderState {
-            path: folder_path.to_string(),
-            created_at: None,
-            modified_at: info.modified,
-            inode: None,
-            has_subfolders: child_scan.has_subfolders,
-        }]);
+        let _ = FolderSubfolderState::update_after_scan(
+            album_id,
+            &[FolderSubfolderState {
+                path: folder_path.to_string(),
+                created_at: None,
+                modified_at: info.modified,
+                inode: None,
+                has_subfolders: child_scan.has_subfolders,
+            }],
+        );
         return Ok(FolderMtimeSyncResult {
             // The frontend uses this to decide whether it needs to reload the
             // current list.  A newly created or cleared association changes
@@ -2468,13 +2473,16 @@ pub fn sync_single_folder(
     }
 
     let mtime = info.modified;
-    let _ = FolderSubfolderState::update_after_scan(album_id, &[FolderSubfolderState {
-        path: folder_path.to_string(),
-        created_at: None,
-        modified_at: mtime,
-        inode: None,
-        has_subfolders: child_scan.has_subfolders,
-    }]);
+    let _ = FolderSubfolderState::update_after_scan(
+        album_id,
+        &[FolderSubfolderState {
+            path: folder_path.to_string(),
+            created_at: None,
+            modified_at: mtime,
+            inode: None,
+            has_subfolders: child_scan.has_subfolders,
+        }],
+    );
 
     Ok(FolderMtimeSyncResult {
         dirty_folder_count: 1,
@@ -2506,7 +2514,10 @@ fn schedule_synced_file_processing(app_handle: tauri::AppHandle, task: SyncedFil
         let file_id = task.file_id;
         let album_id = task.album_id;
 
-        let thumb_result = crate::t_cpu::run_background_blocking(move || {
+        // Tracy zones are opened inside each blocking closure, on the OS
+        // thread that actually performs the thumbnail or embedding work.
+        let thumb_result = crate::t_cpu::run_thumbnail_blocking(move || {
+            let _zone = crate::t_trace::zone!("sync_thumbnail", "file={file_path_for_thumb}");
             let album_sync_lock = album_sync_lock(album_id);
             let _album_sync_guard = match album_sync_lock.lock() {
                 Ok(guard) => guard,
@@ -2548,6 +2559,7 @@ fn schedule_synced_file_processing(app_handle: tauri::AppHandle, task: SyncedFil
         let file_path = task.file_path.clone();
         let album_id = task.album_id;
         let _ = crate::t_cpu::run_background_blocking(move || {
+            let _zone = crate::t_trace::zone!("sync_embedding", "file={file_path}");
             let album_sync_lock = album_sync_lock(album_id);
             let _album_sync_guard = match album_sync_lock.lock() {
                 Ok(guard) => guard,
@@ -3300,37 +3312,45 @@ async fn process_thumbnail_task(
         budget.normal_thumb.clone()
     };
 
-    let _thumb_permit = thumb_semaphore
-        .acquire()
-        .await
-        .map_err(|e| format!("Failed to acquire thumbnail permit: {}", e))?;
-
+    // Root span for the thumbnail request: from here (queued behind the
+    // concurrency permit) until the generated thumbnail is ready to show.
+    // Scoped to just this block — embedding below is a separate, unrelated
+    // pipeline (search-readiness, not display) and gets its own root.
     let task_for_thumb = task.clone();
-    let thumb_ok = crate::t_cpu::run_background_blocking(move || {
-        match crate::t_sqlite::AThumb::get_or_create_thumb(
-            task_for_thumb.file_id,
-            &task_for_thumb.file_path,
-            task_for_thumb.file_type,
-            task_for_thumb.orientation,
-            task_for_thumb.thumbnail_size,
-            false,
-            task_for_thumb.duration,
-            None,
-        ) {
-            Ok(Some(thumb)) if thumb.error_code == 0 => true,
-            Ok(Some(_)) => false,
-            Ok(None) => false,
-            Err(e) => {
-                eprintln!(
-                    "Failed to generate thumb for {}: {}",
-                    task_for_thumb.file_path, e
-                );
-                false
+    let thumb_ok = async move {
+        let _thumb_permit = thumb_semaphore
+            .acquire()
+            .await
+            .map_err(|e| format!("Failed to acquire thumbnail permit: {}", e))?;
+
+        crate::t_cpu::run_thumbnail_blocking(move || {
+            let _zone = crate::t_trace::zone!("thumbnail", "file={}", task_for_thumb.file_path);
+            match crate::t_sqlite::AThumb::get_or_create_thumb(
+                task_for_thumb.file_id,
+                &task_for_thumb.file_path,
+                task_for_thumb.file_type,
+                task_for_thumb.orientation,
+                task_for_thumb.thumbnail_size,
+                false,
+                task_for_thumb.duration,
+                None,
+            ) {
+                Ok(Some(thumb)) if thumb.error_code == 0 => true,
+                Ok(Some(_)) => false,
+                Ok(None) => false,
+                Err(e) => {
+                    eprintln!(
+                        "Failed to generate thumb for {}: {}",
+                        task_for_thumb.file_path, e
+                    );
+                    false
+                }
             }
-        }
-    })
-    .await
-    .map_err(|e| format!("Thumbnail task failed: {}", e))?;
+        })
+        .await
+        .map_err(|e| format!("Thumbnail task failed: {}", e))
+    }
+    .await?;
 
     if !thumb_ok {
         // The file record was created successfully. A preview failure must not
@@ -3369,6 +3389,7 @@ async fn process_thumbnail_task(
     let file_id = task.file_id;
     let file_path = task.file_path.clone();
     let embedding_ok = crate::t_cpu::run_background_blocking(move || {
+        let _zone = crate::t_trace::zone!("embedding", "file={file_path}");
         let ai_state: State<crate::t_ai::AiState> = app_handle_for_embedding.state();
         match crate::t_sqlite::AFile::generate_embedding(&ai_state, file_id) {
             Ok(_) => true,
@@ -3585,6 +3606,10 @@ pub async fn index_album_worker(
                             std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0)
                         });
                     if let Some(task) = outcome.task {
+                        // process_thumbnail_task opens its own `thumbnail_request`
+                        // span around just the thumbnail-generation portion; see
+                        // there for why this call site no longer wraps the whole
+                        // future (embedding is a separate, unrelated pipeline).
                         thumbnail_join_set.spawn(process_thumbnail_task(
                             app_handle.clone(),
                             task,
@@ -3675,11 +3700,11 @@ pub async fn index_album_worker(
                 album_id, error
             );
         }
-        if let Err(error) = AFolder::delete_unseen_in_album(
-            album_id,
-            &folder_subfolder_states,
-        ) {
-            eprintln!("Failed to remove stale folders from album {}: {}", album_id, error);
+        if let Err(error) = AFolder::delete_unseen_in_album(album_id, &folder_subfolder_states) {
+            eprintln!(
+                "Failed to remove stale folders from album {}: {}",
+                album_id, error
+            );
         }
 
         println!("Cleaning up removed files from DB for album {}", album_id);
@@ -3694,10 +3719,9 @@ pub async fn index_album_worker(
                 album_id, error
             );
         }
-        if let Err(error) = reconcile_raw_jpeg_pairs_after_album_index(
-            album_id,
-            group_raw_jpeg_pairs,
-        ) {
+        if let Err(error) =
+            reconcile_raw_jpeg_pairs_after_album_index(album_id, group_raw_jpeg_pairs)
+        {
             eprintln!(
                 "Failed to pair RAW+JPEG files after indexing album {}: {}",
                 album_id, error

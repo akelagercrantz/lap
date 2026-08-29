@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "4b69bf97ccd38b0fb161ccd94c6389887bdf7a04"
+  },
+  "path_in_vcs": "contrib/rust-sdk/perfetto"
+}

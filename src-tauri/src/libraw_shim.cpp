@@ -243,14 +243,11 @@ int lap_libraw_extract_thumbnail(libraw_data_t *raw, int index,
   return LIBRAW_SUCCESS;
 }
 
-int lap_libraw_render_preview(libraw_data_t *raw, int half_size,
-                              int strict_data_error, int max_threads,
-                              LapLibRawImage *out) {
-  if (!raw || !out) {
+int lap_libraw_unpack_preview(libraw_data_t *raw, int half_size,
+                              int strict_data_error, int max_threads) {
+  if (!raw) {
     return LIBRAW_UNSPECIFIED_ERROR;
   }
-
-  std::memset(out, 0, sizeof(*out));
 
   lap_set_omp_threads(max_threads);
 
@@ -264,26 +261,58 @@ int lap_libraw_render_preview(libraw_data_t *raw, int half_size,
                                  &data_error);
   }
 
-  int ret = libraw_unpack(raw);
+  const int ret = libraw_unpack(raw);
+  if (strict_data_error) {
+    libraw_set_dataerror_handler(raw, nullptr, nullptr);
+  }
   if (strict_data_error && data_error.occurred) {
     return LIBRAW_IO_ERROR;
   }
-  if (ret != LIBRAW_SUCCESS) {
-    return ret;
+  return ret;
+}
+
+int lap_libraw_process_preview(libraw_data_t *raw, int strict_data_error) {
+  if (!raw) {
+    return LIBRAW_UNSPECIFIED_ERROR;
+  }
+
+  LapLibRawDataErrorState data_error = {false};
+  if (strict_data_error) {
+    libraw_set_dataerror_handler(raw, lap_libraw_data_error_callback,
+                                 &data_error);
   }
 
   libraw_set_output_bps(raw, 8);
 
-  ret = libraw_dcraw_process(raw);
+  const int ret = libraw_dcraw_process(raw);
+  if (strict_data_error) {
+    libraw_set_dataerror_handler(raw, nullptr, nullptr);
+  }
   if (strict_data_error && data_error.occurred) {
     return LIBRAW_IO_ERROR;
   }
-  if (ret != LIBRAW_SUCCESS) {
-    return ret;
+  return ret;
+}
+
+int lap_libraw_make_preview_image(libraw_data_t *raw, int strict_data_error,
+                                  LapLibRawImage *out) {
+  if (!raw || !out) {
+    return LIBRAW_UNSPECIFIED_ERROR;
+  }
+
+  std::memset(out, 0, sizeof(*out));
+
+  LapLibRawDataErrorState data_error = {false};
+  if (strict_data_error) {
+    libraw_set_dataerror_handler(raw, lap_libraw_data_error_callback,
+                                 &data_error);
   }
 
   int err = LIBRAW_SUCCESS;
   libraw_processed_image_t *image = libraw_dcraw_make_mem_image(raw, &err);
+  if (strict_data_error) {
+    libraw_set_dataerror_handler(raw, nullptr, nullptr);
+  }
   if (strict_data_error && data_error.occurred) {
     if (image) {
       libraw_dcraw_clear_mem(image);
