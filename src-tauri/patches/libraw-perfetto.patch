@@ -1,0 +1,157 @@
+Perfetto instrumentation for LibRaw, kept here because the submodule tracks upstream.
+Apply from the repository root:
+  git -C src-tauri/third_party/LibRaw apply ../../patches/libraw-perfetto.patch
+Base commit: b860248a89d9082b8e0a1e202e516f46af9adb29
+
+diff --git a/src/decoders/crx.cpp b/src/decoders/crx.cpp
+index 94b54b8a..0c034110 100644
+--- a/src/decoders/crx.cpp
++++ b/src/decoders/crx.cpp
+@@ -17,6 +17,7 @@ it under the terms of the one of two licenses as you choose:
+  */
+ 
+ #include "../../internal/libraw_cxx_defs.h"
++#include "libraw_perfetto.h"
+ 
+ #ifdef _abs
+ #undef _abs
+@@ -2623,11 +2624,14 @@ void LibRaw::crxLoadDecodeLoop(void *img, int nPlanes)
+   int results[4] ={0,0,0,0}; // nPlanes is always <= 4
+ #pragma omp parallel for
+   for (int32_t plane = 0; plane < nPlanes; ++plane)
+-   try {
+-    results[plane] = crxDecodePlane(img, plane);
+-   } catch (...) {
+-    results[plane] = 1;
+-   }
++  {
++    LAP_PERFETTO_OMP_WORK("LibRaw CR3 decode plane", plane);
++    try {
++      results[plane] = crxDecodePlane(img, plane);
++    } catch (...) {
++      results[plane] = 1;
++    }
++  }
+ 
+   for (int32_t plane = 0; plane < nPlanes; ++plane)
+     if (results[plane])
+@@ -2644,10 +2648,17 @@ void LibRaw::crxConvertPlaneLineDf(void *p, int imageRow) { crxConvertPlaneLine(
+ void LibRaw::crxLoadFinalizeLoopE3(void *p, int planeHeight)
+ {
+ #ifdef LIBRAW_USE_OPENMP
+-#pragma omp parallel for
+-#endif
++#pragma omp parallel
++  {
++    LAP_PERFETTO_OMP_WORK("LibRaw CR3 row conversion worker", -1);
++#pragma omp for
++    for (int i = 0; i < planeHeight; ++i)
++      crxConvertPlaneLineDf(p, i);
++  }
++#else
+   for (int i = 0; i < planeHeight; ++i)
+     crxConvertPlaneLineDf(p, i);
++#endif
+ }
+ 
+ void LibRaw::crxLoadRaw()
+diff --git a/src/decoders/fuji_compressed.cpp b/src/decoders/fuji_compressed.cpp
+index 0c9b70d6..9cf40325 100644
+--- a/src/decoders/fuji_compressed.cpp
++++ b/src/decoders/fuji_compressed.cpp
+@@ -17,6 +17,7 @@ it under the terms of the one of two licenses as you choose:
+  */
+ 
+ #include "../../internal/libraw_cxx_defs.h"
++#include "libraw_perfetto.h"
+ 
+ #ifdef _abs
+ #undef _abs
+@@ -1159,6 +1160,7 @@ void LibRaw::fuji_decode_loop(fuji_compressed_params *common_info, int count, IN
+ #endif
+   for (cur_block = 0; cur_block < count; cur_block++)
+   {
++    LAP_PERFETTO_OMP_WORK("LibRaw RAF compressed block", cur_block);
+     try
+     {
+       fuji_decode_strip(common_info, cur_block, raw_block_offsets[cur_block], block_sizes[cur_block],
+diff --git a/src/decoders/pana8.cpp b/src/decoders/pana8.cpp
+index 3343d749..e6ae095a 100644
+--- a/src/decoders/pana8.cpp
++++ b/src/decoders/pana8.cpp
+@@ -16,6 +16,7 @@ it under the terms of the one of two licenses as you choose:
+  */
+ 
+ #include "../../internal/libraw_cxx_defs.h"
++#include "libraw_perfetto.h"
+ #include <vector>
+ 
+  // in 8-byte words, 800kb
+@@ -134,6 +135,7 @@ void LibRaw::pana8_decode_loop(void *data)
+ #pragma omp parallel for 
+   for (int stream = 0; stream < scount; stream++)
+   {
++		LAP_PERFETTO_OMP_WORK("LibRaw Panasonic stripe", stream);
+ 		if (pana8_decode_strip(data, stream))
+ 			errs++;
+   }
+diff --git a/src/demosaic/ahd_demosaic.cpp b/src/demosaic/ahd_demosaic.cpp
+index ae87b280..ce823175 100644
+--- a/src/demosaic/ahd_demosaic.cpp
++++ b/src/demosaic/ahd_demosaic.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "../../internal/dcraw_defs.h"
++#include "libraw_perfetto.h"
+ 
+ /*
+    Adaptive Homogeneity-Directed interpolation is based on
+@@ -310,6 +311,7 @@ void LibRaw::ahd_interpolate()
+ #endif
+     for (int top = 2; top < height - 5; top += LIBRAW_AHD_TILE - 6)
+     {
++        LAP_PERFETTO_OMP_WORK("LibRaw AHD tile", top);
+ #ifdef LIBRAW_USE_OPENMP
+         if (0 == omp_get_thread_num())
+ #endif
+diff --git a/src/demosaic/xtrans_demosaic.cpp b/src/demosaic/xtrans_demosaic.cpp
+index 6d9f999c..f5ccf17c 100644
+--- a/src/demosaic/xtrans_demosaic.cpp
++++ b/src/demosaic/xtrans_demosaic.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "../../internal/dcraw_defs.h"
++#include "libraw_perfetto.h"
+ 
+ #define fcol(row, col) xtrans[(row + 6) % 6][(col + 6) % 6]
+ /*
+@@ -179,6 +180,7 @@ void LibRaw::xtrans_interpolate(int passes)
+ #endif
+     for (int top = 3; top < height - 19; top += LIBRAW_AHD_TILE - 16)
+     {
++        LAP_PERFETTO_OMP_WORK("LibRaw X-Trans tile", top);
+ #if defined(LIBRAW_USE_OPENMP)
+         char* buffer = buffers[omp_get_thread_num()];
+ #else
+diff --git a/src/postprocessing/postprocessing_aux.cpp b/src/postprocessing/postprocessing_aux.cpp
+index f93f6808..3944ab5f 100644
+--- a/src/postprocessing/postprocessing_aux.cpp
++++ b/src/postprocessing/postprocessing_aux.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "../../internal/dcraw_defs.h"
++#include "libraw_perfetto.h"
+ 
+ void LibRaw::hat_transform(float *temp, float *base, int st, int size, int sc)
+ {
+@@ -152,6 +153,7 @@ void LibRaw::wavelet_denoise()
+ #pragma omp parallel default(shared) private(                                  \
+     i, col, row, thold, lev, lpass, hpass, temp, c) firstprivate(scale, size)
+   {
++    LAP_PERFETTO_OMP_WORK("LibRaw wavelet denoise worker", -1);
+     temp = (float *)malloc((iheight + iwidth) * sizeof *fimg);
+     FORC(nc)
+     { /* denoise R,G1,B,G3 individually */
