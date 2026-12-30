@@ -45,7 +45,32 @@ The proposed work is split into three reviewable PRs: first establish bounded
 process-wide execution, then add explicit priority scheduling, and finally
 enable and tune OpenMP for interactive RAW previews.
 
-## Current model and experimental path
+## Experiments in brief
+
+Work on the
+[`perf/raw-preview-openmp` experimental branch](https://github.com/akelagercrantz/lap/tree/perf/raw-preview-openmp)
+tested several approaches:
+
+- Enabling OpenMP by itself improved LibRaw's ability to use the CPU, but its
+  worker threads competed freely with scanning and thumbnail work and could
+  freeze the UI.
+- Lowering the OS scheduling priority or QoS of thumbnail threads was difficult
+  to apply consistently across platforms and introduced lock-related priority
+  inversion risks.
+- Cooperatively pausing CPU-heavy background stages gave previews the intended
+  priority without platform-specific thread policy.
+- Leaving filesystem discovery running during that pause exposed an unbounded
+  queue: the scan kept creating thumbnail futures, which produced another burst
+  of work when execution resumed.
+
+The main lesson is that OpenMP cannot be added independently of Lap's scheduler.
+Lap needs process-wide CPU admission and priority, while keeping I/O-oriented
+discovery separate from CPU-heavy processing. The full experiment history and
+the contents of the
+[`perf/raw-preview-openmp` experimental branch](https://github.com/akelagercrantz/lap/tree/perf/raw-preview-openmp)
+are described in the appendix.
+
+## Current concurrency model
 
 Lap currently combines several forms of concurrency:
 
@@ -53,116 +78,39 @@ Lap currently combines several forms of concurrency:
 - Tokio's blocking pool for synchronous CPU and I/O work;
 - per-album semaphores for normal thumbnails, heavy thumbnails, and embeddings;
 - dedicated or ad hoc native threads in some subsystems;
-- internal parallelism in native libraries such as FFmpeg and ONNX Runtime;
-- in the experimental branch, an OpenMP team inside LibRaw.
+- internal parallelism in native libraries such as FFmpeg and ONNX Runtime.
 
-The experiments progressed in stages, with each stage exposing a different part
-of the problem.
+These mechanisms do not share a process-wide CPU budget or a common definition
+of priority. As a result, local limits can each be reasonable while their
+combined demand is too high.
 
-**1. Enable OpenMP for LibRaw.** The first experiment simply enabled LibRaw's
-internal OpenMP parallelism. This substantially changed the resource profile of
-a RAW preview: one Lap task could fan out across many OpenMP worker threads. At
-the same time, Tokio continued running album scanning and thumbnail generation
-according to Lap's existing limits. The two systems had no shared budget and
-could collectively saturate the CPU, causing UI freezes. They also competed as
-peers even though their importance was not equal: when the user is waiting for
-a full-screen preview, background thumbnails should not receive the same claim
-on the machine.
+## Current scheduling limitations
 
-**2. Deprioritize background threads.** The next experiment investigated
-lowering the operating-system quality-of-service or scheduling class of
-thumbnail work. This was not a cohesive solution across Windows, macOS, and
-Linux, and it spread policy into platform-specific thread management. It also
-made correctness harder to reason about: low-priority code can hold a database
-or application lock needed by high-priority work, creating priority inversion.
-Changing thread priority would not bound queued work or reliably control native
-worker threads created by OpenMP either.
+The album walker indexes each file and immediately spawns a
+`process_thumbnail_task` into a `JoinSet`. The set is drained only after
+directory traversal finishes. Per-album semaphores limit how many thumbnail
+decodes execute concurrently, but they do not limit how many Tokio tasks, paths,
+and processing records wait in memory.
 
-**3. Pause thumbnail generation cooperatively.** The simpler experiment was to
-stop starting new thumbnail and embedding stages while a preview was pending or
-running, then resume them after a short cooldown. This gave the preview a clear
-claim on CPU resources without relying on OS-specific priorities. Work already
-running was allowed to complete because LibRaw and started blocking closures
-cannot be safely preempted.
+Other limitations follow from the same fragmented model:
 
-The filesystem scan itself was intentionally left running. Directory traversal
-and basic file discovery are largely I/O-bound and should be able to make
-progress while the user browses previews. Scanning and thumbnail decoding are
-different kinds of work and should not have to stop together.
+- Each album creates its own processing budget, so concurrent scans can exceed
+  the intended process-wide limit.
+- Folder-sync, protocol-regeneration, scan, preview, and other CPU-heavy paths
+  do not all pass through one admission point.
+- Semaphores express capacity but not user-visible priority. Tokio's fair FIFO
+  ordering is useful for equal work, but it cannot make a newly requested
+  preview overtake already waiting background jobs.
+- Native libraries may create their own worker threads after Lap admits a
+  single outer job, so counting only Tokio tasks understates actual CPU demand.
+- Some preview decoders perform synchronous work inside async tasks, which can
+  occupy a Tokio worker that should remain available to drive other futures.
+- Once a `spawn_blocking` closure starts, Tokio cannot abort it. Cancelling the
+  surrounding async task therefore does not immediately stop CPU use or release
+  the true processing capacity.
 
-**4. The pause exposed an existing queue problem.** Although thumbnail
-execution stopped, the scan continued creating one thumbnail future for every
-file it discovered. Those futures accumulated behind the pause and semaphore
-gates. When previewing ended, the backlog resumed and produced another UI
-freeze. Before the pause existed, scanning and thumbnail execution happened at
-similar rates, so the unbounded scheduling was much less visible.
-
-The current branch contains several useful mechanisms produced during this
-work:
-
-- LibRaw and its C++ shim are compiled with OpenMP on Windows, Linux, and macOS.
-  The macOS prototype uses Homebrew `libomp` and statically links its archive.
-- LibRaw metadata and thumbnail operations explicitly use one OpenMP thread,
-  while an interactive RAW preview receives most available logical CPUs, with
-  some capacity reserved for the UI.
-- RAW/TIFF previews use a dedicated decoder thread and a bounded four-request
-  LIFO queue. Duplicate requests share a decode, a reused pending preview can be
-  promoted, old speculative requests can be superseded, and completed previews
-  are cached.
-- New thumbnail and embedding stages are paused while a preview request exists,
-  followed by a 750 ms cooldown. Work already running is allowed to finish.
-- A newer local iteration adds a process-wide thumbnail semaphore and Perfetto
-  instrumentation, including queue depth, CPU use, LibRaw stages, and selected
-  OpenMP work.
-
-These experiments establish that the native integration and the desired UI
-semantics are feasible. They should not be proposed as one merge, however. The
-branch currently mixes platform build changes, scheduling policy, frontend
-preloading, album lifecycle fixes, and profiling infrastructure.
-
-## What the experiments revealed
-
-The main issue is unbounded in-memory admission during an album scan. The walker
-indexes each file and immediately spawns a `process_thumbnail_task` into a
-`JoinSet`. The set is drained only after directory traversal finishes. The
-per-album and global semaphores limit how many thumbnail decodes can run, but
-they do not limit how many Tokio tasks, paths, and processing records can wait.
-
-Before background pausing, production and consumption happened at similar
-rates, which hid this behavior. During a preview, traversal and metadata work
-continue while thumbnail futures accumulate behind several gates. When the
-preview and cooldown end, Lap drains the backlog, producing the observed CPU,
-I/O, database, event, and memory pressure. The newer global thumbnail semaphore
-limits the number of simultaneous decodes, so it reduces the burst, but it does
-not bound the queue or provide backpressure to the scanner.
-
-Other limitations are important:
-
-- Each album creates its own processing budget. Concurrent scans can therefore
-  exceed the intended process-wide limit.
-- Scan thumbnails acquire a per-album permit, then a global permit, then wait at
-  the pause gate. Layered gates make capacity and lock ordering hard to reason
-  about and do not express priority.
-- A fair semaphore is FIFO, not a priority scheduler. Older background waiters
-  can remain ahead of a newly visible thumbnail after a preview finishes.
-- The pause guard is acquired before the preview cache lookup and is used for
-  all backend preview types. Even a cache hit starts the cooldown; rapid
-  browsing can repeatedly delay background progress without doing expensive
-  work.
-- Pending RAW requests also hold pause guards. The preview queue is bounded,
-  but a sequence of slow requests can starve background work for a long time.
-- Only selected thumbnail and embedding paths observe the gate. Face indexing,
-  similarity work, FFmpeg, and other CPU consumers may still compete with an
-  OpenMP decode.
-- Some non-RAW preview decoders still execute synchronous work directly inside
-  an async task.
-- Once a `spawn_blocking` closure has started, Tokio cannot abort it. Aborting
-  the surrounding async task is therefore not equivalent to releasing the CPU
-  resource.
-
-The conclusion is that pausing is a useful experiment in priority, but it is
-not a scheduling model. Lap needs bounded queues, one owner of CPU admission,
-and a clean separation between filesystem discovery and CPU-heavy processing.
+Lap consequently needs bounded queues, one owner of CPU admission, and a clean
+separation between filesystem discovery and CPU-heavy processing.
 
 ## Proposed model
 
@@ -182,21 +130,21 @@ The coordinator should have these properties:
 
 **Bounded admission.** Capacity is reserved before creating or retaining a
 processing task. Queue size must remain a small function of the configured
-worker count, never of album size or preview duration. This does not require
-stopping filesystem discovery whenever thumbnail execution pauses. The scanner
-can persist that a file needs a thumbnail, as it already does through indexed
-file state, while the coordinator pulls only a bounded window of those records
-into memory. Alternatively, a producer may await queue space at a deliberate
-pipeline boundary. In either design, Lap must not retain one waiting future per
-discovered file.
+worker count, never of album size or preview duration. Delaying CPU-heavy
+thumbnail execution for interactive work does not require stopping filesystem
+discovery. The scanner can persist that a file needs a thumbnail, as it already
+does through indexed file state, while the coordinator pulls only a bounded
+window of those records into memory. Alternatively, a producer may await queue
+space at a deliberate pipeline boundary. In either design, Lap must not retain
+one waiting future per discovered file.
 
 **Separate discovery from processing.** Directory traversal, basic metadata,
 and database indexing should be allowed to progress with their own modest I/O
-limit while thumbnail decoding is paused. CPU-heavy metadata paths should still
-go through the coordinator. A durable “needs processing” state allows scanning
-to finish without turning every outstanding thumbnail into a live Tokio task;
-the scheduler can refill its bounded queue in batches as capacity becomes
-available.
+limit even when CPU capacity is temporarily assigned elsewhere. CPU-heavy
+metadata paths should still go through the coordinator. A durable “needs
+processing” state allows scanning to finish without turning every outstanding
+thumbnail into a live Tokio task; the scheduler can refill its bounded queue in
+batches as capacity becomes available.
 
 **Process-wide capacity.** Start with
 `std::thread::available_parallelism()` as a portable estimate, reserve UI
@@ -222,12 +170,13 @@ running finish. Keep heavy-background concurrency low so this delay is bounded.
 If measurements require it, allow a small, explicitly bounded transient overlap
 rather than an unbounded burst.
 
-**Promotion, coalescing, and cancellation.** Preserve the experimental RAW
-queue's useful semantics. A speculative next-image request can be promoted when
-it becomes current; duplicate thumbnail/preview work shares one result; obsolete
-pending work is removed before it starts. Cancellation is cooperative between
-jobs. Capacity for a started blocking job remains charged until its closure
-really exits.
+**Promotion, coalescing, and cancellation.** Preview navigation creates both
+current-image and speculative next-image requests. When a speculative request
+becomes current, the coordinator should promote it rather than submit duplicate
+work. Requests for the same thumbnail or preview should share one result, and
+obsolete pending work should be removed before it starts. Cancellation is
+cooperative between jobs. Capacity for a started blocking job remains charged
+until its closure really exits.
 
 **Simple resource ordering.** Never hold an album/database lock while awaiting
 coordinator admission, and never re-enter the coordinator while holding such a
@@ -248,21 +197,30 @@ LibRaw enables internal parallel regions when built with OpenMP. The OpenMP
 runtime is a second executor, so Lap must control when it runs and how large its
 team may be.
 
-The dedicated RAW decoder thread is a good boundary to retain. For each decode,
-the coordinator grants `N` CPU tokens and the shim calls
-`omp_set_num_threads(N)` before entering LibRaw. OpenMP defines this setting for
-subsequent parallel regions of the current task, which is why setting it on the
-stable caller thread is preferable to a process-global environment variable.
-Only one interactive RAW decode should be active initially. Metadata and scan
-thumbnails should continue to request one OpenMP thread.
+A dedicated RAW-preview executor with one long-lived caller thread provides a
+clear boundary between Lap and the OpenMP runtime:
+
+- serializing preview calls prevents two large OpenMP teams from running at the
+  same time;
+- the coordinator can grant `N` CPU tokens before the executor enters LibRaw;
+- the shim can call `omp_set_num_threads(N)` on the same initiating thread for
+  every decode, matching OpenMP's per-current-task control model;
+- a stable caller gives OpenMP runtimes the opportunity to retain worker
+  threads between decodes, although reuse is runtime-specific and must not be
+  assumed for correctness;
+- a small request queue can coalesce duplicate previews, promote the image that
+  became current, and discard obsolete speculative work before it consumes CPU.
+
+The executor does not decide global priority itself. It starts a decode only
+after the process-wide coordinator grants capacity. Initially, only one
+interactive RAW decode should be active. Metadata and scan-thumbnail calls to
+LibRaw should explicitly request one OpenMP thread so that background work does
+not create additional teams.
 
 The default `N` should be selected by benchmark rather than simply using every
-logical CPU. The current prototype reserves two logical CPUs on machines with
-more than four, which gives ten threads on the test i7-8700K when all twelve
-logical CPUs are available to the process. RAW processing may be limited by
-memory bandwidth, and Chromium, Tokio, the OS, and native codecs still need
-capacity. A conservative cap may produce nearly the same latency with better
-system responsiveness.
+logical CPU. RAW processing may be limited by memory bandwidth, and Chromium,
+Tokio, the OS, and native codecs still need capacity. A conservative cap may
+produce nearly the same latency with better system responsiveness.
 
 OpenMP must be treated as a platform capability:
 
@@ -276,9 +234,9 @@ OpenMP must be treated as a platform capability:
 - Other or unsupported toolchains: keep a serial LibRaw fallback. A build-time
   feature and a runtime diagnostic/kill switch make regressions recoverable.
 
-The temporary Perfetto changes inside the LibRaw submodule are useful for
-experimentation but should not require Lap to maintain a LibRaw fork in the
-shipping implementation.
+Detailed native profiling may require temporary LibRaw instrumentation during
+development, but the shipping implementation should use upstream LibRaw and
+must not require Lap to maintain a permanent fork solely for tracing.
 
 ## Proposed three-PR progression
 
@@ -297,25 +255,25 @@ No OpenMP and no priority policy yet.
 - Route scan, folder-sync, protocol-regeneration, and other thumbnail producers
   through the same limit; remove redundant per-album CPU budgets.
 - Ensure synchronous preview decoding runs off Tokio's async worker threads.
-- Preserve cancellation accounting until a started blocking closure exits.
+- Keep cancellation accounting active until a started blocking closure exits.
 - Add lightweight queue-depth, wait-time, and in-flight metrics and regression
   tests for boundedness.
 
-This PR directly fixes the backlog/freeze and is valuable independently.
+This prevents an album-sized in-memory processing backlog and is valuable
+independently of priority scheduling or OpenMP.
 
 ### PR 2: add priority-aware coordination
 
-- Replace the pause/cooldown gate and layered semaphores with bounded queues and
-  a single dispatcher.
+- Add bounded priority queues and a single dispatcher for CPU-heavy media work.
 - Introduce the four work classes, promotion, coalescing, cancellation, job
   weights, and an aging/fairness rule.
-- Integrate the bounded RAW preview queue with coordinator admission while
-  keeping one active decoder.
+- Add a bounded RAW-preview queue behind coordinator admission, initially with
+  one active decoder.
 - Audit lock ordering and migrate remaining CPU-heavy producers, particularly
   those that can overlap with full-screen browsing.
 - Demonstrate that a preview requested during a scan starts after only the
-  bounded set of already-running, non-preemptible jobs, and that no post-preview
-  surge occurs.
+  bounded set of already-running, non-preemptible jobs, and that background
+  processing cannot restart as an uncontrolled surge.
 
 ### PR 3: enable OpenMP for interactive RAW previews
 
@@ -361,3 +319,118 @@ improvement without making the desktop unresponsive.
   documents why its result is an estimate rather than a full resource model.
 - [OpenMP `omp_set_num_threads`](https://www.openmp.org/spec-html/5.1/openmpsu120.html)
   defines the per-current-task control used by the proposed shim boundary.
+
+## Appendix: experimentation narrative
+
+The combined work-in-progress is available on the
+[`perf/raw-preview-openmp` experimental branch](https://github.com/akelagercrantz/lap/tree/perf/raw-preview-openmp).
+Not every intermediate approach remains in its code. The linked work is a record
+of the investigation and includes profiling infrastructure and other WIP
+changes; it is not intended to be merged as one PR.
+
+### A.1 OpenMP without coordination
+
+The investigation started with the narrowest performance change: compile
+LibRaw and its C++ shim with OpenMP so that LibRaw's parallel regions could use
+multiple cores. The build work covered MSVC OpenMP on Windows, `libgomp` on
+Linux, and Homebrew `libomp` on macOS.
+
+This allowed one RAW preview call to fan out from its calling thread into an
+OpenMP team. Lap's existing Tokio work was unaware of that team and continued
+to run scan thumbnails according to its own concurrency limits. A single Tokio
+job therefore no longer represented a single thread of CPU demand. During an
+album scan, OpenMP workers and thumbnail workers saturated the machine together
+and caused UI freezes.
+
+The result also exposed a policy problem. Background thumbnails and the preview
+the user was actively waiting for competed equally for CPU time. Improving RAW
+decode throughput alone was therefore insufficient; Lap needed to give the
+interactive request a larger share of the available resources.
+
+### A.2 OS scheduling priority and QoS
+
+The next approach considered lowering the operating-system priority or QoS
+class of thumbnail workers. The available APIs and their effects differed
+across Windows, macOS, and Linux, while OpenMP could create workers outside the
+thread-management code applying those settings.
+
+Thread priority also interacts poorly with application locks. A low-priority
+thumbnail task can hold a database, album, cache, or generation lock needed by
+a high-priority preview-related task. The high-priority task then waits for work
+that the OS has deliberately deprioritized: a classic priority inversion. Avoiding
+that across all relevant locks would add substantial platform-specific and
+correctness complexity without bounding the amount of pending work.
+
+The experiment was therefore not developed into the proposed solution. Lap
+should express priority when admitting jobs, before they acquire application
+resources, rather than attempting to repair contention using OS thread policy.
+
+### A.3 Cooperative background pause
+
+The next implementation used an application-level pause. A preview request
+increments an active-preview count. New thumbnail and embedding stages wait
+while that count is non-zero and through a 750 ms cooldown after the final
+preview completes. Work that has already entered a blocking closure is allowed
+to finish because Tokio cannot abort it safely after it starts.
+
+The scan itself deliberately continues. Filesystem traversal and basic discovery
+are primarily I/O-oriented and can make useful progress while the CPU is devoted
+to a preview. The desired separation is therefore:
+
+- continue discovering and indexing files;
+- temporarily stop starting CPU-heavy background processing;
+- resume that processing at a controlled rate when interactive demand ends.
+
+The implementation demonstrated that a cooperative policy can give previews
+CPU headroom without platform-specific QoS. It also showed limitations of a
+binary pause: every queued preview extends the pause, and acquiring the pause
+guard before checking the preview cache means even a cache hit starts the
+cooldown.
+
+### A.4 Unbounded thumbnail scheduling
+
+Pausing execution made an existing property of the album pipeline visible. For
+every indexed file that needs processing, the walker spawns a
+`process_thumbnail_task` into a `JoinSet`. It does not consume the set until
+directory traversal is complete. While thumbnail execution is paused, the scan
+can consequently create a live Tokio task for every discovered file.
+
+When the preview and cooldown finish, those tasks begin draining through the
+per-album semaphores. The accumulated CPU, filesystem, database, and frontend
+event activity causes another period of poor responsiveness. Without the pause,
+production and consumption had often advanced at similar rates, which made the
+unbounded scheduling less obvious.
+
+A later iteration added a process-wide thumbnail semaphore and acquired its
+permit before waiting for background work to resume. That bounds simultaneous
+thumbnail execution and prevents every waiter from entering the blocking pool
+at once. It still does not bound the number of waiting Tokio tasks, and FIFO
+semaphore order cannot prioritize a newly visible thumbnail over the older
+backlog. This is why the proposal distinguishes bounded execution from bounded
+in-memory admission.
+
+### A.5 Other mechanisms evaluated
+
+The
+[`perf/raw-preview-openmp` experimental branch](https://github.com/akelagercrantz/lap/tree/perf/raw-preview-openmp)
+also contains prototypes for several supporting mechanisms:
+
+- A long-lived RAW decoder thread with additional stack space runs one preview
+  at a time. Its queue holds at most four active or pending requests and runs
+  the newest pending request first.
+- Requests for the same RAW file share a decode. A pending preload can be
+  promoted when it becomes the current image, the oldest speculative request
+  can be superseded, and completed previews are cached by file signature.
+- The LibRaw shim requests one OpenMP thread for metadata and thumbnail work,
+  while preview calls receive a larger team derived from available parallelism.
+- The build integrates MSVC `vcomp`, Linux `libgomp`, and a statically linked
+  Homebrew `libomp` archive on macOS.
+- Optional Perfetto instrumentation records request queueing, processing stages,
+  queue depth, and process CPU use. A reset script makes album-thumbnail traces
+  repeatable.
+
+Temporary worker markers were also added locally inside the LibRaw submodule to
+observe coarse OpenMP work such as RAF blocks and demosaic tiles. Those
+submodule modifications are not included in the
+[`perf/raw-preview-openmp` experimental branch](https://github.com/akelagercrantz/lap/tree/perf/raw-preview-openmp)
+and are not required by the proposed shipping design.
